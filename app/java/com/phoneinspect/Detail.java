@@ -1,48 +1,147 @@
 package com.phoneinspect;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
-import android.content.DialogInterface;
-import android.graphics.Typeface;
-import android.util.TypedValue;
-import android.view.ViewGroup;
-import android.widget.ScrollView;
-import android.widget.TextView;
-import android.widget.Toast;
+import android.text.TextUtils;
+import android.view.*;
+import android.widget.*;
 
-public class Detail {
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import static android.view.ViewGroup.LayoutParams.*;
 
-    public static void show(final Activity a, final Net.Record r) {
-        final String txt = build(r);
+/** A full-window overlay. The host WebView and the filtered network list stay attached. */
+final class Detail extends Dialog {
+    private final Net.Record record;
+    private final CodeReader[] pages = new CodeReader[4];
+    private final TextView[] tabs = new TextView[4];
+    private final FrameLayout content;
+    private final TextView summary;
+    private int current;
+    private Net.Body lastBody;
+    private final Runnable monitor = new Runnable() {
+        public void run() {
+            if (!isShowing()) return;
+            if (lastBody != record.body) refreshBody();
+            if (lastBody.pending) content.postDelayed(this, 500);
+        }
+    };
 
-        TextView tv = new TextView(a);
-        tv.setText(txt);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        tv.setTypeface(Typeface.MONOSPACE);
-        tv.setTextColor(0xFFE6E8EB);
-        tv.setPadding(26, 26, 26, 26);
-        tv.setTextIsSelectable(true);
-        tv.setLineSpacing(6f, 1f);
+    static Detail show(Activity activity, Net.Record record, Runnable onClose) {
+        Detail d = new Detail(activity, record);
+        d.setOnDismissListener(ignored -> onClose.run());
+        d.show();
+        Window w = d.getWindow();
+        w.setLayout(MATCH_PARENT, MATCH_PARENT);
+        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        if (d.lastBody.pending) d.content.post(d.monitor);
+        return d;
+    }
 
-        ScrollView sv = new ScrollView(a);
-        sv.setBackgroundColor(0xFF14161A);
-        sv.addView(tv);
-        int h = (int) (a.getResources().getDisplayMetrics().heightPixels * 0.58f);
-        sv.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h));
+    private Detail(Activity a, Net.Record r) {
+        super(a, android.R.style.Theme_Material_NoActionBar);
+        record = r;
+        LinearLayout root = new LinearLayout(getContext());
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFF10141A);
+        setContentView(root);
+        LinearLayout top = new LinearLayout(getContext());
+        root.addView(top, MATCH_PARENT, dp(48));
+        TextView back = title("‹ 返回");
+        back.setOnClickListener(v -> dismiss());
+        top.addView(back, dp(62), MATCH_PARENT);
+        TextView name = title(r.method + "  " + r.url);
+        name.setSingleLine();
+        name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        name.setOnLongClickListener(v -> { copy(a, r.url); return true; });
+        top.addView(name, new LinearLayout.LayoutParams(0, MATCH_PARENT, 1));
+        TextView all = title("复制全部");
+        all.setTextColor(0xFF87BCFF);
+        all.setOnClickListener(v -> copy(a, build(r)));
+        top.addView(all, dp(78), MATCH_PARENT);
 
-        new AlertDialog.Builder(a)
-                .setTitle(clip(r.method + " " + r.url, 64))
-                .setView(sv)
-                .setPositiveButton("复制全部", new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) {
-                        copy(a, txt);
-                    }
-                })
-                .setNegativeButton("关闭", null)
-                .show();
+        summary = title("");
+        summary.setBackgroundColor(0xFF161F2C);
+        summary.setTextSize(12);
+        summary.setPadding(dp(6), dp(6), dp(6), dp(6));
+        root.addView(summary, MATCH_PARENT, WRAP_CONTENT);
+        LinearLayout bar = new LinearLayout(getContext());
+        root.addView(bar, MATCH_PARENT, dp(44));
+        String[] labels = {"概览", "请求头", "响应头", "响应体"};
+        for (int i = 0; i < tabs.length; i++) {
+            final int index = i;
+            tabs[i] = title(labels[i]);
+            tabs[i].setOnClickListener(v -> select(index));
+            bar.addView(tabs[i], new LinearLayout.LayoutParams(0, MATCH_PARENT, 1));
+        }
+        content = new FrameLayout(getContext());
+        root.addView(content, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
+        refreshBody();
+        select(0);
+    }
+
+    private int dp(int n) { return PanelAdapter.dp(getContext(), n); }
+
+    private TextView title(String text) {
+        TextView v = new TextView(getContext());
+        v.setText(text);
+        v.setTextSize(13);
+        v.setTextColor(0xFFDFE8F5);
+        v.setGravity(Gravity.CENTER);
+        return v;
+    }
+
+    private void select(int index) {
+        if (current != index && pages[current] != null) pages[current].closeSearch();
+        current = index;
+        if (pages[index] == null) {
+            CodeReader page = pages[index] = new CodeReader(getContext());
+            content.addView(page, MATCH_PARENT, MATCH_PARENT);
+            if (index == 0) refreshBody();
+            else if (index == 3) showBody(record.body);
+            else {
+                String text = index == 1 ? record.requestHeaders : record.responseHeaders;
+                page.showHeaders(text);
+            }
+        }
+        for (int i = 0; i < tabs.length; i++) {
+            tabs[i].setTextColor(i == index ? 0xFF98C6FF : 0xFF99A6B9);
+            tabs[i].setBackgroundColor(i == index ? 0xFF20324A : 0xFF191F28);
+            if (pages[i] != null) pages[i].setVisibility(i == index ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void refreshBody() {
+        Net.Body body = lastBody = record.body;
+        String status = statusOf(record);
+        if (record.kind == Net.Record.KIND_INTERCEPTED) {
+            status += "   " + record.protocol + "   " + record.cost + " ms   " + record.size + " B";
+        }
+        summary.setText("#" + record.navId + "   " + status);
+        if (pages[0] != null) pages[0].show(overview(record), CodeDocument.HEADERS, "", true);
+        if (pages[3] != null) showBody(body);
+    }
+
+    private void showBody(Net.Body body) {
+        String info = body.notice;
+        if (body.text.isEmpty() && info.isEmpty()) {
+            info = record.kind == Net.Record.KIND_INTERCEPTED ? "响应体为空" : kindLine(record);
+        }
+        pages[3].show(body.text, CodeDocument.language(record.mime, body.text), info, body.complete);
+    }
+
+    @Override public void onBackPressed() {
+        if (!pages[current].closeSearch()) dismiss();
+    }
+
+    @Override protected void onStop() {
+        content.removeCallbacks(monitor);
+        for (CodeReader page : pages) if (page != null) page.clear();
+        super.onStop();
     }
 
     public static void copy(Context c, String s) {
@@ -56,10 +155,19 @@ public class Detail {
     }
 
     private static String build(Net.Record r) {
+        Net.Body body = r.body;
+        return "注意：可能含敏感信息，请勿公开粘贴。\n\n" + overview(r)
+                + "\n── 请求头 ──\n" + nz(r.requestHeaders)
+                + "\n── 响应头 ──\n" + nz(r.responseHeaders)
+                + "\n── 响应体 ──\n" + body.notice + "\n" + body.text;
+    }
+
+    private static String overview(Net.Record r) {
         StringBuilder sb = new StringBuilder();
 
-        sb.append("注意：以下内容含 Cookie 等敏感信息，复制后请勿粘贴到公开场合。\n\n");
-
+        sb.append("时间: ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+                .format(new Date(r.time))).append("\n");
+        if (!r.mime.isEmpty()) sb.append("类型: ").append(r.mime).append("\n");
         head(sb, "请求");
         sb.append(r.method).append(' ').append(r.url).append('\n');
         if (r.mainFrame) sb.append("(主文档请求)\n");
@@ -70,9 +178,6 @@ public class Detail {
             sb.append("最终地址: ").append(r.finalUrl).append('\n');
         }
         sb.append('\n');
-
-        head(sb, "请求头");
-        sb.append(nz(r.requestHeaders)).append("\n\n");
 
         head(sb, "响应");
         if (r.protocol != null && !r.protocol.isEmpty()) sb.append(r.protocol).append(' ');
@@ -87,18 +192,11 @@ public class Detail {
         }
         sb.append('\n');
 
-        head(sb, "响应头");
-        sb.append(nz(r.responseHeaders)).append("\n\n");
-
         if (r.chain != null && r.chain.length() > 0) {
             head(sb, "重定向链");
             sb.append(r.chain).append('\n');
         }
 
-        if (r.bodyPreview != null && r.bodyPreview.length() > 0) {
-            head(sb, "响应体预览");
-            sb.append(r.bodyPreview).append('\n');
-        }
         return sb.toString();
     }
 
@@ -134,8 +232,4 @@ public class Detail {
         return (s == null || s.length() == 0) ? "(空)" : s;
     }
 
-    private static String clip(String s, int n) {
-        if (s == null) return "";
-        return s.length() <= n ? s : s.substring(0, n) + "…";
-    }
 }

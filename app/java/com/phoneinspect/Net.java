@@ -40,7 +40,7 @@ public class Net {
         public String requestHeaders = "";
         public String responseHeaders = "";
         public String chain = "";
-        public String bodyPreview = "";
+        public volatile Body body = new Body("", "", false);
         public String mime = "";
         public String protocol = "";
         public String finalUrl = "";
@@ -50,6 +50,31 @@ public class Net {
         public long size = 0;
         public boolean mainFrame = false;
         public long time = System.currentTimeMillis();
+    }
+
+    /** Immutable snapshots also keep open detail views consistent while older bodies are trimmed. */
+    static final class Body {
+        static final int LIMIT = 512 * 1024;
+        final String text, notice;
+        final boolean complete, pending;
+        Body(String text, String notice, boolean complete) {
+            this(text, notice, complete, false);
+        }
+        Body(String text, String notice, boolean complete, boolean pending) {
+            this.pending = pending;
+            this.text = text;
+            this.notice = notice;
+            this.complete = complete;
+        }
+        static Body decoded(String text, int bytes) {
+            if (bytes <= LIMIT && text.length() <= LIMIT) return new Body(text, "", true);
+            return new Body(prefix(text, LIMIT), "超过 512 KiB，仅保留开头部分", false);
+        }
+        static String prefix(String s, int cap) {
+            int end = Math.min(cap, s.length());
+            if (end > 0 && Character.isHighSurrogate(s.charAt(end - 1))) end--;
+            return s.substring(0, end);
+        }
     }
 
     public static class LogItem {
@@ -95,6 +120,30 @@ public class Net {
                 if (r.id == 0) r.id = ++recordSeq;
                 records.add(0, r);
                 while (records.size() > 400) records.remove(records.size() - 1);
+                trimBodies();
+            }
+            touch();
+        }
+
+        // At most 8 MiB of UTF-16 payload retained in the network history.
+        static final int BODY_CHARS = 4 * 1024 * 1024;
+        private void trimBodies() {
+            int chars = 0;
+            for (Record r : records) chars += r.body.text.length();
+            for (int i = records.size() - 1; i >= 0 && chars > BODY_CHARS; i--) {
+                Record r = records.get(i);
+                String text = r.body.text;
+                if (text.length() <= 2048) continue;
+                String keep = Body.prefix(text, 2048);
+                chars -= text.length() - keep.length();
+                r.body = new Body(keep, "历史记录内存达到上限，仅保留开头部分", false);
+            }
+        }
+
+        void finishStream(Record r, Body body) {
+            synchronized (records) {
+                r.body = body;
+                trimBodies();
             }
             touch();
         }

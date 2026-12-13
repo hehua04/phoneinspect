@@ -35,6 +35,9 @@ jobs:
       - name: JVM 回归测试
         run: python3 tests/run.py
 
+      - name: 元素拾取回归测试
+        run: node tests/picker.js
+
       - name: 上传 APK
         uses: actions/upload-artifact@v4
         with:

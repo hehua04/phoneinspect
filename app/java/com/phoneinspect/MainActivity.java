@@ -102,7 +102,10 @@ public class MainActivity extends Activity {
             + "ov.style.cssText='position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;"
             + "z-index:2147483647;border:2px solid #4C8DFF;background:rgba(76,141,255,0.18);"
             + "display:none;box-sizing:border-box';document.documentElement.appendChild(ov);}return ov;}"
-            + "function draw(){if(!lastEl)return;var o=ovl();var r=lastEl.getBoundingClientRect();"
+            + "function clearPick(){lastEl=null;if(ov){ov.remove();ov=null;}}"
+            + "function draw(){if(!window.__PI_PICK||!lastEl)return;"
+            + "if(!lastEl.isConnected){clearPick();return;}"
+            + "var o=ovl();var r=lastEl.getBoundingClientRect();"
             + "o.style.display='block';o.style.left=r.left+'px';o.style.top=r.top+'px';"
             + "o.style.width=r.width+'px';o.style.height=r.height+'px';}"
             + "function clean(s,n){return (s||'').replace(/\\s+/g,' ').trim().slice(0,n);}"
@@ -138,12 +141,13 @@ public class MainActivity extends Activity {
             + "pick(t.clientX,t.clientY);},true);"
             + "document.addEventListener('click',function(e){if(!window.__PI_PICK)return;"
             + "e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();},true);"
-            + "window.addEventListener('scroll',function(){draw();},true);"
-            + "window.addEventListener('resize',function(){draw();},true);"
             + "window.__PI_PICK=false;"
             + "window.__PI_SETPICK=function(on){window.__PI_PICK=!!on;"
-            + "if(on){try{var ae=document.activeElement;if(ae&&ae.blur)ae.blur();}catch(x){}}"
-            + "if(!on&&ov)ov.style.display='none';};"
+            + "if(!on){window.removeEventListener('scroll',draw,true);"
+            + "window.removeEventListener('resize',draw,true);clearPick();return;}"
+            + "window.addEventListener('scroll',draw,true);window.addEventListener('resize',draw,true);"
+            + "try{var ae=document.activeElement;if(ae&&ae.blur)ae.blur();}catch(x){}};"
+            + "window.addEventListener('pagehide',function(){window.__PI_SETPICK(false);});"
             + "window.__PI_DOM=function(ticket){var s='';"
             + "try{s=document.documentElement.outerHTML||'';}catch(e){s='';}"
             + "var total=s.length;var MAX=800000;"
@@ -188,7 +192,11 @@ public class MainActivity extends Activity {
 
     private TextView tabNet, tabLog, tabElem, tabSrc, tabInfo;
     private TextView btnClear, btnExport, btnPick;
-    private TextView elemText, srcText, chipRaw, chipDom, infoBody;
+    private TextView elemText, chipRaw, chipDom, infoBody, expand;
+    private CodeReader rawReader, domReader;
+    private boolean expanded;
+    private View panelSpace;
+    private Detail detail;
     private LinearLayout logView, elementView, sourceView;
     private LinearLayout netView;
     private View infoView;
@@ -232,8 +240,10 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(C_BG);
-        setContentView(root);
-        rootView = root;
+        FrameLayout stage = new FrameLayout(this);
+        stage.addView(root, full());
+        setContentView(stage);
+        rootView = stage;
 
         root.addView(buildBar(), lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(52)));
         root.addView(buildModeRow(), lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
@@ -244,8 +254,13 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         panel = buildPanel();
-        root.addView(panel, lp(LinearLayout.LayoutParams.MATCH_PARENT, panelHeight()));
-        setupImeWatcher(root);
+        // Keep WebView dimensions unchanged when the panel expands over it.
+        panelSpace = new View(this);
+        root.addView(panelSpace, lp(LinearLayout.LayoutParams.MATCH_PARENT, panelHeight()));
+        stage.addView(panel, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, panelHeight(), Gravity.BOTTOM));
+        panel.setClickable(true);
+        setupImeWatcher(stage);
 
         store.attach(refreshListener);
 
@@ -614,6 +629,9 @@ public class MainActivity extends Activity {
         });
         head.addView(btnClear);
         head.addView(btnExport);
+        expand = smallBtn("全屏", () -> setExpanded(!expanded));
+        expand.setTextColor(0xFF87BCFF);
+        head.addView(expand);
 
         p.addView(head, lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)));
 
@@ -630,7 +648,19 @@ public class MainActivity extends Activity {
                 // 按行自带 id 反查，不用 position 直接索引 store.records：
                 // 加载中新记录头插会使整表下移，按 position 取会打开邻居
                 Net.Record r = netAdapter.recordFor(v, pos);
-                if (r != null) Detail.show(MainActivity.this, r);
+                if (r == null || detail != null) return;
+                final int top = v.getTop();
+                detail = Detail.show(MainActivity.this, r, () -> {
+                    detail = null;
+                    if (isDestroyed() || isFinishing()) return;
+                    refreshCounts();
+                    for (int i = 0; i < netAdapter.getCount(); i++) {
+                        if (netAdapter.getItemId(i) == r.id) {
+                            netList.setSelectionFromTop(i, top);
+                            break;
+                        }
+                    }
+                });
             }
         });
         // 网络页套一层：过滤条 + 列表。列表用 weight 吃掉剩下的高度
@@ -876,18 +906,12 @@ public class MainActivity extends Activity {
                 }
             }
         }));
-        bar.addView(smallBtn("复制", new Runnable() {
-            public void run() {
-                Detail.copy(MainActivity.this, srcText.getText().toString());
-            }
-        }));
-        v.addView(bar, lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)));
-
-        ScrollView sc = new ScrollView(this);
-        srcText = monoText();
-        sc.addView(srcText);
-        v.addView(sc, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        v.addView(bar, lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(36)));
+        rawReader = new CodeReader(this);
+        domReader = new CodeReader(this);
+        domReader.setVisibility(View.GONE);
+        v.addView(rawReader, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        v.addView(domReader, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         return v;
     }
 
@@ -1063,6 +1087,8 @@ public class MainActivity extends Activity {
 
         public void onPageStarted(WebView v, String u, Bitmap f) {
             store.navigation.started(u, v.getUrl());
+            rawReader.clear();
+            domReader.clear();
             if (tab == PanelAdapter.TAB_SRC) renderSource();
             evalCspBlocked = false;
             resetPick();
@@ -1277,6 +1303,7 @@ public class MainActivity extends Activity {
     }
 
     private void setTab(int t) {
+        if (tab == PanelAdapter.TAB_SRC && t != tab) activeReader().closeSearch();
         if (t != PanelAdapter.TAB_ELEM && pickOn) togglePick();
         tab = t;
 
@@ -1310,6 +1337,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshCounts() {
+        if (detail != null) return; // Keep collecting in Store, restore the clicked row on dismiss.
         if (netAdapter != null) netAdapter.notifyDataSetChanged();
         if (logAdapter != null) logAdapter.notifyDataSetChanged();
 
@@ -1406,6 +1434,7 @@ public class MainActivity extends Activity {
     // ---- 元素拾取 ----
 
     private void togglePick() {
+        if (!pickOn && expanded) setExpanded(false);
         pickOn = !pickOn;
         applyPick();
     }
@@ -1459,7 +1488,10 @@ public class MainActivity extends Activity {
     // ---- 源码 ----
 
     private void setSrcMode(boolean dom) {
+        if (srcDom != dom) activeReader().closeSearch();
         srcDom = dom;
+        rawReader.setVisibility(dom ? View.GONE : View.VISIBLE);
+        domReader.setVisibility(dom ? View.VISIBLE : View.GONE);
         if (chipRaw != null) {
             chipRaw.setTextColor(dom ? C_DIM : 0xFF0F1115);
             chipRaw.setBackground(round(dom ? 0x00000000 : C_ACC, 6));
@@ -1475,28 +1507,16 @@ public class MainActivity extends Activity {
         renderSource();
     }
 
+    private CodeReader activeReader() { return srcDom ? domReader : rawReader; }
+
     private void renderSource() {
-        if (srcText == null) return;
-        if (srcDom) {
-            String s = store.navigation.dom(web.getUrl());
-            if (s == null || s.length() == 0) {
-                srcText.setText("正在抓取当前 DOM…\n\n"
-                        + "DOM 是 JS 执行后的结果，不含 shadow DOM，input 里的当前输入值"
-                        + "也不会出现在 outerHTML 中。");
-            } else {
-                srcText.setText(s);
-            }
-        } else {
-            String s = store.navigation.source();
-            if (s == null || s.length() == 0) {
-                srcText.setText("还没有拿到原文。\n\n"
-                        + "原文是拦截层从服务器响应里拿到的原始字节，"
-                        + "需要处于「拦截 GET」模式并刷新一次页面。\n\n"
-                        + "它比 DOM 快照更可信：注释、原始缩进、未被 JS 渲染的模板都在。");
-            } else {
-                srcText.setText(s);
-            }
+        String text = srcDom ? store.navigation.dom(web.getUrl()) : store.navigation.source();
+        String info = "";
+        if (text.isEmpty()) {
+            info = srcDom ? "正在抓取 DOM… 若无结果请在加载完成后刷新"
+                    : "尚未取得当前主文档。请开启「拦截 GET」后重新加载网页。";
         }
+        activeReader().show(text, CodeDocument.HTML, info, true);
     }
 
     private void captureDom() {
@@ -1939,13 +1959,26 @@ public class MainActivity extends Activity {
         return PanelAdapter.dp(this, v);
     }
 
+    private void setExpanded(boolean value) {
+        if (value && pickOn) togglePick();
+        expanded = value;
+        expand.setText(value ? "半屏" : "全屏");
+        ViewGroup.LayoutParams params = panel.getLayoutParams();
+        params.height = value ? ViewGroup.LayoutParams.MATCH_PARENT : panelHeight();
+        panel.setLayoutParams(params);
+        applyPanel();
+    }
+
     public void onBackPressed() {
+        if (panelOn && tab == PanelAdapter.TAB_SRC && activeReader().closeSearch()) return;
+        if (expanded) { setExpanded(false); return; }
         if (web != null && web.canGoBack()) {
             web.goBack();
             return;
         }
         if (panel != null && panel.getVisibility() == View.VISIBLE) {
-            panel.setVisibility(View.GONE);
+            panelOn = false;
+            applyPanel();
             return;
         }
         super.onBackPressed();
@@ -1958,8 +1991,13 @@ public class MainActivity extends Activity {
         // 和 WebView 的 IME 处理撞在一起会导致键盘弹起后立刻收起。
         if (panel == null) return;
         int h = panelHeight();
+        ViewGroup.LayoutParams space = panelSpace.getLayoutParams();
+        if (space.height != h) {
+            space.height = h;
+            panelSpace.setLayoutParams(space);
+        }
         ViewGroup.LayoutParams p = panel.getLayoutParams();
-        if (p.height != h) {
+        if (!expanded && p.height != h) {
             p.height = h;
             panel.setLayoutParams(p);
         }
@@ -1996,7 +2034,8 @@ public class MainActivity extends Activity {
     private void applyPanel() {
         if (panel == null) return;
         boolean typingInPanel = imeOpen && panel.hasFocus();
-        boolean show = panelOn && (!imeOpen || typingInPanel);
+        boolean show = panelOn && (expanded || !imeOpen || typingInPanel);
+        panelSpace.setVisibility(show ? View.VISIBLE : View.GONE);
         panel.setVisibility(show ? View.VISIBLE : View.GONE);
         fitAboveKeyboard();
     }
@@ -2024,6 +2063,9 @@ public class MainActivity extends Activity {
 
     protected void onDestroy() {
         store.detach(refreshListener);
+        if (detail != null) detail.dismiss();
+        if (rawReader != null) rawReader.clear();
+        if (domReader != null) domReader.clear();
         store.main.removeCallbacks(refreshTask);
         try {
             if (web != null) {

@@ -1,6 +1,7 @@
 # Run after "bash build.sh unsigned", or use -Backup with an offline destination.
 [CmdletBinding(DefaultParameterSetName='Sign')]
 param(
+    [Parameter(ParameterSetName='Sign')][switch]$Candidate,
     [Parameter(ParameterSetName='Sign')][string]$InputApk = 'build/aligned.apk',
     [Parameter(ParameterSetName='Backup',Mandatory)][string]$Backup
 )
@@ -50,6 +51,11 @@ if ($LASTEXITCODE -ne 0 -or $report -notcontains "Signer #1 certificate SHA-256 
     throw 'Signature does not match the pinned release certificate.'
 }
 $target = Join-Path $PSScriptRoot 'PhoneInspect.apk'
+if ($Candidate) {
+    $dir = Join-Path $PSScriptRoot '.workbuddy'
+    if (!(Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+    $target = Join-Path $dir ("PhoneInspect-" + $v.versionName + ".apk")
+}
 Move-Item -LiteralPath $pending -Destination $target -Force
 if (Test-Path -LiteralPath "$target.idsig") { Remove-Item -LiteralPath "$target.idsig" }
 $report | Select-Object -First 4

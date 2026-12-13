@@ -173,12 +173,94 @@ public final class Regression {
         }
     }
 
+    private static String repeat(char c, int n) {
+        char[] chars = new char[n];
+        java.util.Arrays.fill(chars, c);
+        return new String(chars);
+    }
+
+    private static void reader() {
+        String text = repeat('a', 511) + "😀XY\r\n\nSecond\n";
+        CodeDocument doc = new CodeDocument(text, CodeDocument.HTML, null);
+        check(doc.count == 5 && doc.start(1) == 511 && doc.end(1) == 515, "CRLF and surrogate");
+        check(doc.line(1) == 0 && doc.continuation(1) && doc.line(2) == 1, "logical lines");
+        check(doc.find("a😀xy", false).get(510) && doc.find("a😀xy", true).isEmpty(), "boundary search");
+        check(doc.find("", false).isEmpty() && doc.find("aa", true).cardinality() == 255, "nonoverlap");
+        check(doc.rowAt(510) == 0 && doc.rowAt(511) == 1 && doc.rowAt(text.length()) == 4, "jump");
+        String json = "{\"id\":1234567890123456789012345,\"id\":[true,null,{\"q\":\"},\\\"\"}],\"empty\":[]}";
+        JsonLayout.Result formatted = JsonLayout.parse(json);
+        check(formatted != null && formatted.text.replace(" ", "").replace("\n", "").equals(json),
+                "preserve duplicate keys, numbers, string escapes");
+        CodeDocument tree = new CodeDocument(formatted.text, CodeDocument.JSON, formatted.foldEnd);
+        java.util.BitSet collapsed = new java.util.BitSet();
+        collapsed.set(2);
+        int[] visible = tree.visible(collapsed);
+        check(visible.length == 5 && visible[3] == tree.foldEnd(2)+1, "fold child");
+        collapsed.set(0);
+        check(tree.visible(collapsed).length == 1, "fold root");
+        check(tree.find("true", false).cardinality() == 1, "find folded value");
+        for (String bad : new String[]{"", "[", "01", "false?", "{\"x\":}", "{\"x\":1,}", "[1,]",
+                "\"\\q\"", "\"\\u1\"", "[NaN]", repeat('[', 200) + repeat(']', 200)}) {
+            check(JsonLayout.parse(bad) == null, "reject malformed or excessive JSON");
+        }
+        String longLine = "<div class=\"" + repeat('x', 900) + "\">OK</div>\n<!-- note\nmore -->";
+        CodeDocument html = new CodeDocument(longLine, CodeDocument.HTML, null);
+        int[] ink = new int[longLine.length()];
+        for (int i = 0; i < html.count; i++) {
+            int base = html.start(i);
+            html.color(i, (from, to, color) -> java.util.Arrays.fill(ink, base+from, base+to, color));
+        }
+        check(ink[0] == Syntax.TAG && ink[5] == Syntax.KEY && ink[640] == Syntax.VALUE
+                && ink[longLine.length()-2] == Syntax.COMMENT, "multirow lexical state");
+        for (String snippet : new String[]{"const n = 9;", "font-size: 10px;", "\"id\": 1", "Host: abc"}) {
+            int lang = snippet.startsWith("const") ? CodeDocument.JS : snippet.startsWith("font")
+                    ? CodeDocument.CSS : snippet.startsWith("Host") ? CodeDocument.HEADERS : CodeDocument.JSON;
+            int[] first = {0};
+            new CodeDocument(snippet, lang, null).color(0, (a, b, c) -> { if (a == 0) first[0] = c; });
+            check(first[0] == (lang == CodeDocument.JS ? Syntax.WORD : Syntax.KEY), "color " + snippet);
+        }
+        check(CodeDocument.headerLayout("A: 1\nB: 12:34\nA: 2").equals("A:\n  1\nB:\n  12:34\nA:\n  2"), "headers");
+        String big = "<html>" + repeat('x', 799985) + "needleEND";
+        long begin = System.nanoTime();
+        CodeDocument full = new CodeDocument(big, CodeDocument.HTML, null, true);
+        check(full.prepareSyntax() && !full.prepareSyntax(), "deferred state built once");
+        int offset = full.find("needle", false).nextSetBit(0);
+        check(offset == big.length() - 9 && full.rowAt(offset) == full.count - 1, "long single line");
+        check(full.count == 1563 && full.line(full.count - 1) == 0, "bounded rows");
+        System.out.println("800k index + search (desktop JVM, ms): " + (System.nanoTime()-begin)/1000000);
+    }
+
+    private static void bodies() {
+        store.clearRecords();
+        java.nio.charset.Charset utf = java.nio.charset.StandardCharsets.UTF_8;
+        check(Replay.decodePrefix("abc中文".getBytes(utf), 5, utf).equals("abc"), "UTF-8 byte limit");
+        String limit = repeat('x', Net.Body.LIMIT);
+        check(Net.Body.decoded(limit, limit.length()).complete, "exact body limit");
+        check(!Net.Body.decoded(limit, limit.length()+1).complete, "above body limit");
+        check(Net.Body.prefix("a😀b", 2).equals("a"), "preview surrogate");
+        for (int i = 0; i < 10; i++) {
+            Net.Record r = new Net.Record();
+            r.body = Net.Body.decoded(limit, limit.length());
+            store.addRecord(r);
+        }
+        Net.Record newest = store.records.get(0);
+        check(newest.body.complete && !store.records.get(9).body.complete, "trim oldest");
+        store.finishStream(newest, new Net.Body("abc", "sample", false));
+        check(!newest.body.complete && newest.body.text.equals("abc"), "late stream");
+        int size = 0;
+        for (Net.Record r : store.records) size += r.body.text.length();
+        check(size <= Net.Store.BODY_CHARS, "history budget");
+        store.clearRecords();
+    }
+
     public static void main(String[] args) throws Exception {
         crashHandler();
         groups();
         navigation();
         logs();
         cancelOnNavigation();
+        reader();
+        bodies();
         System.out.println("PASS: " + passed + " checks");
     }
 }

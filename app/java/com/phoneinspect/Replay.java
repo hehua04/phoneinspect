@@ -43,7 +43,6 @@ public class Replay {
 
     private static final int MAX_HOPS = 6;
     private static final int MAX_BODY = 4 * 1024 * 1024;
-    private static final int PREVIEW = 6000;
     private static final int SNIFF_BYTES = 8192;
     /** 流式交付时留给面板的开头字节数 */
     private static final int PREVIEW_BYTES = 8192;
@@ -313,27 +312,34 @@ public class Replay {
                     rec.cost = System.currentTimeMillis() - t0;
                     rec.mime = mimeOf(ct, current.toString(), data);
                     rec.finalUrl = current.toString();
-                    rec.bodyPreview = preview(data, ct, rec.mime);
-
-                    // 主文档的原始字节留一份，供「源码 · 原文」视图使用。
-                    // 这是服务器真实输出，比 outerHTML 更可信（注释、缩进、模板都在）。
-                    if (mainFrame && isText(rec.mime)) {
+                    String encoding = detectCharset(ct, data, rec.mime);
+                    if (isText(rec.mime)) {
                         try {
-                            String html = new String(data,
-                                    java.nio.charset.Charset.forName(
-                                            detectCharset(ct, data, rec.mime)));
-                            if (html.length() > 512 * 1024) {
-                                html = html.substring(0, 512 * 1024)
-                                        + "\n\n<!-- 已截断，原始长度 " + html.length() + " 字符 -->";
+                            int length = Math.min(data.length, Net.Body.LIMIT);
+                            Charset charset = Charset.forName(encoding);
+                            String text = decodePrefix(data, length, charset);
+                            rec.body = Net.Body.decoded(text, data.length);
+                            if (mainFrame) {
+                                // The source view has its own character limit, independent of the byte budget.
+                                String html = data.length == length ? text
+                                        : new String(data, charset);
+                                if (html.length() > Net.Body.LIMIT) {
+                                    html = Net.Body.prefix(html, Net.Body.LIMIT)
+                                            + "\n\n<!-- 已截断，原始长度 " + html.length() + " 字符 -->";
+                                }
+                                store.navigation.setSource(navId, html);
                             }
-                            store.navigation.setSource(navId, html);
-                        } catch (Throwable ignored) { }
+                        } catch (RuntimeException badEncoding) {
+                            rec.body = new Net.Body("", "文本解码失败", false);
+                        }
+                    } else {
+                        rec.body = new Net.Body("", "二进制内容 · " + data.length + " 字节", false);
                     }
 
                     // 先构造再落库：构造器可能对状态码/参数抛异常，
                     // 先 add 会导致同一条记录被 catch 分支再加一遍。
                     WebResourceResponse out = new WebResourceResponse(rec.mime,
-                            detectCharset(ct, data, rec.mime),
+                            encoding,
                             code, reason(code), clean(resp.headers()),
                             new ByteArrayInputStream(data));
                     store.addRecord(rec);
@@ -436,6 +442,7 @@ public class Replay {
         rec.cost = System.currentTimeMillis() - t0;
         rec.responseHeaders = rec.responseHeaders
                 + "\n\n(" + note + "，内容由 WebView 边读边渲染，面板只保留开头一段)";
+        rec.body = new Net.Body("", "流式传输中，结束后可查看文本预览", false, true);
         WebResourceResponse out = new WebResourceResponse(rec.mime,
                 detectCharset(ct, EMPTY, rec.mime), rec.status, reason(rec.status),
                 clean(resp.headers()),
@@ -493,10 +500,10 @@ public class Replay {
             try { resp.close(); } catch (Throwable ignored) { }
             try {
                 rec.size = total;
-                if (text && head.size() > 0) {
-                    rec.bodyPreview = preview(head.toByteArray(), ct, rec.mime);
-                }
-                store.touch();
+                byte[] prefix = head.toByteArray();
+                String sample = text ? new String(prefix, Charset.forName(detectCharset(ct, prefix, rec.mime))) : "";
+                store.finishStream(rec, new Net.Body(sample, text
+                        ? "流式文本，仅采样前 " + prefix.length + " 字节" : "二进制流，不提供文本预览", false));
             } catch (Throwable ignored) { }
         }
     }
@@ -706,15 +713,15 @@ public class Replay {
         }
     }
 
-    private static String preview(byte[] data, String ct, String mime) {
-        if (!isText(mime)) return "(二进制内容，" + data.length + " 字节)";
-        try {
-            String s = new String(data, Charset.forName(detectCharset(ct, data, mime)));
-            if (s.length() > PREVIEW) s = s.substring(0, PREVIEW) + "\n…（已截断）";
-            return s;
-        } catch (Throwable t) {
-            return "(解码失败)";
-        }
+    // Avoid rendering a replacement character when the preview ends mid-codepoint.
+    static String decodePrefix(byte[] data, int length, Charset charset) {
+        if (length == data.length) return new String(data, charset);
+        java.nio.CharBuffer out = java.nio.CharBuffer.allocate(length);
+        charset.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+                .decode(java.nio.ByteBuffer.wrap(data, 0, length), out, false);
+        out.flip();
+        return out.toString();
     }
 
     private static String reason(int code) {
