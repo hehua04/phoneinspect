@@ -144,13 +144,15 @@ public class MainActivity extends Activity {
             + "window.__PI_SETPICK=function(on){window.__PI_PICK=!!on;"
             + "if(on){try{var ae=document.activeElement;if(ae&&ae.blur)ae.blur();}catch(x){}}"
             + "if(!on&&ov)ov.style.display='none';};"
-            + "window.__PI_DOM=function(){var s='';"
+            + "window.__PI_DOM=function(ticket){var s='';"
             + "try{s=document.documentElement.outerHTML||'';}catch(e){s='';}"
             + "var total=s.length;var MAX=800000;"
             + "if(s.length>MAX){s=s.substring(0,MAX)+'\\n\\n<!-- 已截断，实际 '+total+' 字符 -->';}"
-            + "PI.domReset();var SZ=60000;"
-            + "for(var i=0;i<s.length;i+=SZ){PI.domChunk(s.substr(i,SZ));}"
-            + "PI.domDone(location.href);};"
+            + "var SZ=60000;"
+            + "for(var i=0;i<s.length;){var end=Math.min(i+SZ,s.length);"
+            + "var c=s.charCodeAt(end-1);if(end<s.length&&c>=55296&&c<=56319)end--;"
+            + "PI.domChunk(ticket,s.substring(i,end));i=end;}"
+            + "PI.domDone(ticket,location.href);};"
             + "})();";
 
     private static final String HOME =
@@ -197,11 +199,12 @@ public class MainActivity extends Activity {
     private TextView[] modeChip;
     private TextView[] protoChip;
 
-    private final StringBuilder domBuf = new StringBuilder();
+    private final Runnable refreshListener = this::scheduleRefresh;
+    private static boolean crashHandlerInstalled;
 
     private final Net.Store store = Net.Store.get();
-    private int mode = Net.MODE_INTERCEPT;
-    private int proto = Net.PROTO_AUTO;
+    private volatile int mode = Net.MODE_INTERCEPT;
+    private volatile int proto = Net.PROTO_AUTO;
     private int tab = PanelAdapter.TAB_NET;
     private boolean pickOn = false;
     private boolean srcDom = false;
@@ -218,7 +221,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         if (b != null) pendingExportName = b.getString(STATE_PENDING_EXPORT);
-        installCrashHandler();
+        installCrashHandler(getApplicationContext());
         // 自己就是调试工具，开着让 chrome://inspect 也能接进来做对照
         WebView.setWebContentsDebuggingEnabled(true);
 
@@ -244,12 +247,7 @@ public class MainActivity extends Activity {
         root.addView(panel, lp(LinearLayout.LayoutParams.MATCH_PARENT, panelHeight()));
         setupImeWatcher(root);
 
-        store.netListener = new Runnable() {
-            public void run() { scheduleRefresh(); }
-        };
-        store.logListener = new Runnable() {
-            public void run() { scheduleRefresh(); }
-        };
+        store.attach(refreshListener);
 
         CookieManager.getInstance().setAcceptCookie(true);
         setMode(Net.MODE_INTERCEPT, false);
@@ -261,9 +259,9 @@ public class MainActivity extends Activity {
     // ---- 崩溃兜底 ----
 
     /** 这个 App 本身就是调试工具，出问题不该还得找电脑看 logcat */
-    private void installCrashHandler() {
+    private static synchronized void installCrashHandler(final Context ctx) {
+        if (crashHandlerInstalled) return;
         final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
-        final Context ctx = getApplicationContext();
         Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
             public void uncaughtException(Thread t, Throwable e) {
                 try {
@@ -272,6 +270,7 @@ public class MainActivity extends Activity {
                 if (prev != null) prev.uncaughtException(t, e);
             }
         });
+        crashHandlerInstalled = true;
     }
 
     private static void saveCrash(Context ctx, Thread t, Throwable e) {
@@ -872,7 +871,7 @@ public class MainActivity extends Activity {
                 if (srcDom) captureDom();
                 else {
                     renderSource();
-                    Toast.makeText(MainActivity.this, "原文来自最近一次拦截的主文档",
+                    Toast.makeText(MainActivity.this, "原文仅显示当前导航已取得的主文档",
                             Toast.LENGTH_SHORT).show();
                 }
             }
@@ -1063,6 +1062,8 @@ public class MainActivity extends Activity {
         }
 
         public void onPageStarted(WebView v, String u, Bitmap f) {
+            store.navigation.started(u, v.getUrl());
+            if (tab == PanelAdapter.TAB_SRC) renderSource();
             evalCspBlocked = false;
             resetPick();
             // 换了文档，上一页拾取到的元素信息一定失效。
@@ -1076,6 +1077,10 @@ public class MainActivity extends Activity {
         public void onPageFinished(WebView v, String u) {
             setUrlText(u);
             inject();
+            if (tab == PanelAdapter.TAB_SRC && u != null && u.equals(v.getUrl())) {
+                if (srcDom) captureDom();
+                else renderSource();
+            }
         }
 
         public void onReceivedSslError(WebView v, SslErrorHandler handler, SslError error) {
@@ -1097,7 +1102,7 @@ public class MainActivity extends Activity {
         // 这个方法是 WebView 在后台线程回调的，任何未捕获异常都会直接杀掉进程，
         // 所以整段兜底：出问题就记一条然后交回 WebView，绝不让 App 闪退。
         try {
-            if (mode == Net.MODE_OFF) return null;
+            final int activeMode = mode;
 
             String url = r.getUrl() == null ? "" : r.getUrl().toString();
             if (url.length() == 0
@@ -1111,19 +1116,14 @@ public class MainActivity extends Activity {
 
             // 主文档请求 = 一次新导航的分界点。用它而不是 onPageStarted：
             // onPageStarted 比 shouldInterceptRequest 晚，主文档那条记录会被算进上一段
-            int nav;
-            String page;
-            if (r.isForMainFrame()) {
-                // 新页开始：上一页还在跑的请求没必要再跑完
-                Replay.cancelAll();
-                nav = store.startNav(url);
-                page = url;
-            } else {
-                nav = store.currentNav;
-                page = store.currentPageUrl;
-            }
+            Navigation.Page current = r.isForMainFrame()
+                    ? store.navigation.request(url) : store.navigation.current();
+            if (r.isForMainFrame()) Replay.cancelBefore(current.id);
+            if (activeMode == Net.MODE_OFF) return null;
+            int nav = current.id;
+            String page = current.url;
 
-            if (mode == Net.MODE_RECORD || !"GET".equalsIgnoreCase(method)) {
+            if (activeMode == Net.MODE_RECORD || !"GET".equalsIgnoreCase(method)) {
                 Net.Record rec = new Net.Record();
                 rec.kind = Net.Record.KIND_SKIPPED_BEFORE;
                 rec.navId = nav;
@@ -1131,7 +1131,7 @@ public class MainActivity extends Activity {
                 rec.method = method;
                 rec.url = url;
                 rec.mainFrame = r.isForMainFrame();
-                rec.note = mode == Net.MODE_RECORD ? "仅记录模式，未重放" : "非 GET，未重放";
+                rec.note = activeMode == Net.MODE_RECORD ? "仅记录模式，未重放" : "非 GET，未重放";
                 rec.requestHeaders = Replay.dump(h);
                 rec.responseHeaders = "(未拦截，无响应信息)";
                 store.addRecord(rec);
@@ -1144,8 +1144,9 @@ public class MainActivity extends Activity {
             try {
                 Net.Record rec = new Net.Record();
                 rec.kind = Net.Record.KIND_FAILED;
-                rec.navId = store.currentNav;
-                rec.pageUrl = store.currentPageUrl;
+                Navigation.Page page = store.navigation.current();
+                rec.navId = page.id;
+                rec.pageUrl = page.url;
                 rec.method = "?";
                 rec.url = String.valueOf(r.getUrl());
                 rec.note = "拦截层异常";
@@ -1160,9 +1161,10 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void log(String level, String msg) {
             Net.LogItem l = new Net.LogItem();
-            l.navId = store.currentNav;
-            l.pageUrl = store.currentPageUrl;
-            l.level = level == null || level.length() == 0 ? "log" : level;
+            Navigation.Page page = store.navigation.current();
+            l.navId = page.id;
+            l.pageUrl = page.url;
+            l.level = level == null || level.isEmpty() || level.length() > 32 ? "log" : level;
             l.msg = msg == null ? "" : msg;
             store.addLog(l);
         }
@@ -1179,28 +1181,15 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public void domReset() {
-            synchronized (domBuf) { domBuf.setLength(0); }
+        public void domChunk(long ticket, String s) {
+            store.navigation.append(ticket, s);
         }
 
         @JavascriptInterface
-        public void domChunk(String s) {
-            if (s == null) return;
-            synchronized (domBuf) {
-                if (domBuf.length() < 900000) domBuf.append(s);
-            }
-        }
-
-        @JavascriptInterface
-        public void domDone(String href) {
-            final String s;
-            synchronized (domBuf) { s = domBuf.toString(); }
-            // 带上抓取时的地址，源码页才能判断这份 DOM 是不是当前页面的
-            store.setDom(href, s);
-            store.main.post(new Runnable() {
-                public void run() {
-                    if (tab == PanelAdapter.TAB_SRC && srcDom) srcText.setText(s);
-                }
+        public void domDone(long ticket, String href) {
+            if (!store.navigation.finish(ticket, href)) return;
+            store.main.post(() -> {
+                if (!isDestroyed() && tab == PanelAdapter.TAB_SRC && srcDom) renderSource();
             });
         }
     }
@@ -1478,9 +1467,7 @@ public class MainActivity extends Activity {
             chipDom.setBackground(round(dom ? C_ACC : 0x00000000, 6));
         }
         if (dom) {
-            boolean empty = store.domHtml == null || store.domHtml.length() == 0;
-            // 上一站抓的 DOM 不能再冒充当前页：换站后自动重抓一次
-            if (empty || isForeign(store.domUrl)) {
+            if (store.navigation.dom(web.getUrl()).isEmpty()) {
                 captureDom();
                 return;
             }
@@ -1491,70 +1478,32 @@ public class MainActivity extends Activity {
     private void renderSource() {
         if (srcText == null) return;
         if (srcDom) {
-            String s = store.domHtml;
+            String s = store.navigation.dom(web.getUrl());
             if (s == null || s.length() == 0) {
                 srcText.setText("正在抓取当前 DOM…\n\n"
                         + "DOM 是 JS 执行后的结果，不含 shadow DOM，input 里的当前输入值"
                         + "也不会出现在 outerHTML 中。");
             } else {
-                srcText.setText(foreignNote(store.domUrl) + s);
+                srcText.setText(s);
             }
         } else {
-            String s = store.sourceHtml;
+            String s = store.navigation.source();
             if (s == null || s.length() == 0) {
                 srcText.setText("还没有拿到原文。\n\n"
                         + "原文是拦截层从服务器响应里拿到的原始字节，"
                         + "需要处于「拦截 GET」模式并刷新一次页面。\n\n"
                         + "它比 DOM 快照更可信：注释、原始缩进、未被 JS 渲染的模板都在。");
             } else {
-                srcText.setText(foreignNote(store.sourceUrl) + s);
+                srcText.setText(s);
             }
         }
     }
 
-    /** 这份数据抓取时的地址是否已经不属于当前页面（按 host 判断） */
-    private boolean isForeign(String fromUrl) {
-        String a = hostOf(fromUrl);
-        String b = hostOf(web == null ? "" : web.getUrl());
-        return a.length() > 0 && b.length() > 0 && !a.equals(b);
-    }
-
-    /** 不删数据，只在前面加一行来源说明——删了就没法回看上一站的内容了 */
-    private String foreignNote(String fromUrl) {
-        if (!isForeign(fromUrl)) return "";
-        String a = hostOf(fromUrl);
-        String b = hostOf(web == null ? "" : web.getUrl());
-        return "注意：以下内容来自 " + a + "，不属于当前页面 " + b + "\n"
-                + "（页面已跳转，或当前处于「仅记录」模式，没有为新页面重新抓取）\n\n";
-    }
-
-    private static String hostOf(String u) {
-        if (u == null) return "";
-        int i = u.indexOf("://");
-        if (i < 0) return "";
-        String s = u.substring(i + 3);
-        int e = s.length();
-        for (int k = 0; k < s.length(); k++) {
-            char c = s.charAt(k);
-            if (c == '/' || c == '?' || c == '#') { e = k; break; }
-        }
-        s = s.substring(0, e);
-        int at = s.lastIndexOf('@');
-        if (at >= 0) s = s.substring(at + 1);
-        int colon = s.lastIndexOf(':');
-        if (colon >= 0 && s.indexOf(']') < colon) s = s.substring(0, colon);
-        return s.toLowerCase();
-    }
-
     private void captureDom() {
-        domBuf.setLength(0);
-        // 换站后重抓时，先退回"正在抓取"占位：
-        // 继续显示上一站的 DOM 会让人以为当前页就长这样（抓取要几十毫秒到几百毫秒）
-        if (isForeign(store.domUrl)) store.setDom(store.domUrl, "");
+        long ticket = store.navigation.beginDom();
         renderSource();
-        if (web != null) {
-            web.evaluateJavascript("window.__PI_DOM&&window.__PI_DOM();", null);
-        }
+        if (ticket == 0) return;
+        web.evaluateJavascript("window.__PI_DOM&&window.__PI_DOM(" + ticket + ");", null);
     }
 
     // ---- 执行 JS ----
@@ -1571,8 +1520,9 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             lit = "\"\"";
         }
+        final Navigation.Page page = store.navigation.current();
         if (evalCspBlocked) {
-            runEvalInline(code);
+            runEvalInline(code, page);
             return;
         }
 
@@ -1586,10 +1536,11 @@ public class MainActivity extends Activity {
             public void onReceiveValue(String v) {
                 String out = unescape(v);
                 if ("__PI_EVAL_BLOCKED_BY_CSP__".equals(out)) {
+                    if (store.navigation.current() != page) return;
                     evalCspBlocked = true;
-                    runEvalInline(code);
+                    runEvalInline(code, page);
                 } else {
-                    addEvalLog(code, out);
+                    addEvalLog(page, code, out);
                 }
             }
         });
@@ -1600,17 +1551,19 @@ public class MainActivity extends Activity {
      * 宿主注入的脚本不受页面 script-src 约束，所以这里能跑；代价是拿不到 eval 的包装，
      * 只能返回脚本本身的完成值（最后一条语句的值），undefined 会显示成 null。
      */
-    private void runEvalInline(final String code) {
+    private void runEvalInline(final String code, final Navigation.Page page) {
         String js = "try{" + code + "\n}catch(e){'ERROR: '+(e&&e.message?e.message:e)}";
         web.evaluateJavascript(js, new ValueCallback<String>() {
             public void onReceiveValue(String v) {
-                addEvalLog(code, unescape(v));
+                addEvalLog(page, code, unescape(v));
             }
         });
     }
 
-    private void addEvalLog(String code, String out) {
+    private void addEvalLog(Navigation.Page page, String code, String out) {
         Net.LogItem l = new Net.LogItem();
+        l.navId = page.id;
+        l.pageUrl = page.url;
         l.level = "eval";
         l.msg = code + "\n→ " + out;
         store.addLog(l);
@@ -1686,8 +1639,8 @@ public class MainActivity extends Activity {
                 .append("Set-Cookie 和重定向链。\n");
         sb.append("· POST / PUT 不重发（拿不到请求体），只记录 URL 与请求头。\n");
         sb.append("· 页面出现异常时，切到「仅记录」或「关闭」做对比。\n");
-        sb.append("· 协议可随时切换；「仅 HTTP/2」在服务端不支持时会直接失败，正好用来探测有没有开 h2。\n");
-        sb.append("· 超过 4MB 或流媒体不重放，会标为「跳过重放」并交回 WebView，该请求实际会发两次。\n");
+        sb.append("· H2 用于探测。未协商到 HTTP/2 时会记录结果，交回 WebView 加载。\n");
+        sb.append("· 超过 4 MiB 的响应和流媒体边读边传。流式文本在关闭时从前 8192 字节生成预览。\n");
         sb.append("· 主文档的 3xx 不由工具跟随，交回 WebView 自己跳，否则页面里的相对路径会解析错。\n");
         sb.append("· 点击列表任意请求查看详情，详情内文字可长按选中。\n");
         sb.append("· 「元素」tab：开启拾取后点页面元素，可看标签、选择器路径、尺寸和关键样式。\n");
@@ -1734,6 +1687,7 @@ public class MainActivity extends Activity {
         if (rc == 0 && lc == 0) return null;
 
         StringBuilder sb = new StringBuilder(64 * 1024);
+        SimpleDateFormat clock = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US);
         sb.append("# PhoneInspect 导出\n\n");
         sb.append("时间  ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
                 .format(new Date())).append('\n');
@@ -1743,15 +1697,15 @@ public class MainActivity extends Activity {
                 .append("  (API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("模式  ").append(modeName()).append('\n');
         sb.append("协议  ").append(protoName()).append('\n');
-        sb.append("页面  ").append(store.currentPageUrl).append('\n');
+        sb.append("页面  ").append(store.navigation.current().url).append('\n');
         sb.append("记录  ").append(rc).append(" 条请求 / ").append(lc).append(" 条日志\n\n");
         sb.append("# 含请求头、Set-Cookie 与响应头，分享前确认接收方可信。\n\n");
 
-        sb.append("## 网络（从早到晚）\n\n");
+        sb.append("## 网络（按入库顺序）\n\n");
         synchronized (store.records) {
             for (int i = store.records.size() - 1; i >= 0; i--) {
                 Net.Record r = store.records.get(i);
-                sb.append("[#").append(r.navId).append("] ")
+                sb.append(Net.exportPrefix(clock, r.time, r.navId))
                         .append(r.method).append(' ').append(r.url).append('\n');
                 sb.append("  status=").append(r.status >= 0 ? String.valueOf(r.status) : "-")
                         .append("  ").append(kindName(r.kind))
@@ -1776,11 +1730,12 @@ public class MainActivity extends Activity {
             }
         }
 
-        sb.append("## 控制台（从早到晚）\n\n");
+        sb.append("## 控制台（按入库顺序）\n\n");
         synchronized (store.logs) {
             for (int i = store.logs.size() - 1; i >= 0; i--) {
                 Net.LogItem l = store.logs.get(i);
-                sb.append('[').append(l.level).append("] ").append(l.msg).append('\n');
+                sb.append(Net.exportPrefix(clock, l.time, l.navId))
+                        .append('[').append(l.level).append("] ").append(l.msg).append('\n');
             }
         }
         return sb.toString();
@@ -1797,8 +1752,9 @@ public class MainActivity extends Activity {
 
     private static String kindName(int kind) {
         switch (kind) {
-            case Net.Record.KIND_SKIPPED_BEFORE: return "未发送";
+            case Net.Record.KIND_SKIPPED_BEFORE: return "未重放";
             case Net.Record.KIND_SKIPPED_AFTER: return "已探测未接管";
+            case Net.Record.KIND_CANCELED: return "已取消";
             case Net.Record.KIND_FAILED: return "失败";
             default: return "已接管";
         }
@@ -2067,6 +2023,8 @@ public class MainActivity extends Activity {
     }
 
     protected void onDestroy() {
+        store.detach(refreshListener);
+        store.main.removeCallbacks(refreshTask);
         try {
             if (web != null) {
                 web.removeJavascriptInterface("PI");

@@ -9,6 +9,11 @@ build/
 
 # 调试签名，bootstrap/build 首次运行会自动生成
 debug.keystore
+.signing/
+*.p12
+*.jks
+*.keystore
+*.dpapi
 
 # 会话数据
 .workbuddy/

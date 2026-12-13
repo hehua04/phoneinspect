@@ -7,7 +7,7 @@
 **EN** · An on-device network inspector for Android WebView. Requests are replayed through its own HTTP stack, so you see real status codes, redirect chains and `Set-Cookie` — things page-level JS (Eruda, vConsole) can never read. No PC, no USB, no Gradle: `bash build.sh` produces a ~250KB APK.
 
 <p align="center">
-  <img src="docs/shot-list.png" width="31%" alt="请求列表：绿色已接管、橙色已探测未接管、灰色未发送、红色失败，按页面分段" />
+  <img src="docs/shot-list.png" width="31%" alt="请求列表：绿色已接管、橙色已探测未接管、灰色未重放、红色失败，按页面分段" />
   <img src="docs/shot-filter.png" width="31%" alt="只看失败，tab 上显示 1/7" />
   <img src="docs/shot-detail.png" width="31%" alt="详情页把这条请求到底发生了什么写清楚" />
 </p>
@@ -20,7 +20,7 @@
 2. 打开 App，在顶部输入网址 —— 页面就在 App 内打开
 3. 底部面板五块：网络 / 控制台 / 元素 / 源码 / 信息
 
-仓库里的包用本机 debug key 签名。**你自己重新构建的包签名不同，无法覆盖安装**，需要先卸载（会丢数据）。
+从 1.5.2 起，根目录的 PhoneInspect.apk 使用独立发布证书。旧版调试包与新版发布包签名不同，无法直接覆盖安装。切换前请先保存需要保留的记录，卸载会清除应用数据。自行构建和 CI 生成的调试包使用相同包名，不能覆盖正式包。
 
 minSdk 26（Android 8+），无原生库，不分 32/64 位。
 
@@ -38,7 +38,7 @@ PhoneInspect 把拦截搬到 WebView 的原生层，用 OkHttp（`libs/okhttp-3.
 
 | 模式 | 行为 | 用在哪 |
 |---|---|---|
-| **拦截 GET**（默认） | 原生层重发 GET，拿到状态码、全部响应头、`Set-Cookie`、重定向链、响应体前 6KB，再回填给 WebView | 排查接口问题 |
+| **拦截 GET**（默认） | 原生层重发 GET，拿到状态码、全部响应头、`Set-Cookie`、重定向链、文本预览（最多 6000 个 UTF-16 代码单元），再回填给 WebView | 排查接口问题 |
 | **仅记录** | 只记 URL 和请求头，不动真实流量 | 怀疑拦截本身引起异常时对照 |
 | **关闭** | 完全等同普通浏览器 | 定位问题时做减法 |
 
@@ -68,8 +68,8 @@ PhoneInspect 把拦截搬到 WebView 的原生层，用 OkHttp（`libs/okhttp-3.
 
 **源码** —— 两个视图，差别本身就是线索：
 
-- **原文**：拦截层拿到的服务器响应字节，解码后展示。这是真正的 `view-source`，注释、原始缩进、还没被 JS 渲染的模板都在，上限 512KB。原文里有、DOM 里没有的东西，就是被 JS 改写掉的。
-- **DOM**：`document.documentElement.outerHTML` 快照，反映 JS 执行后的结构。分片回传避免 IPC 大包，上限 800KB。
+- **原文**：拦截层拿到的服务器响应字节，解码后展示。这是真正的 `view-source`，注释、原始缩进、还没被 JS 渲染的模板都在，最多保留 524288 个 UTF-16 代码单元。换页时清除旧原文，未接管新主文档时显示为空。
+- **DOM**：`document.documentElement.outerHTML` 快照，反映 JS 执行后的结构。分片回传避免 IPC 大包，最多保留 800000 个 UTF-16 代码单元。换页或重新抓取后，旧快照的迟到分片会被忽略。
 
 **控制台** —— 底部输入框在页面上下文执行 JS，结果显示为紫色 `[eval]` 日志。优先用 `eval` 而不是函数包裹，`return` 和局部变量声明都是正常语义。页面 CSP 的 `script-src` 不含 `'unsafe-eval'` 时自动改走直接注入：宿主 `evaluateJavascript` 不受页面 CSP 约束，否则严格 CSP 的站点连 `document.title` 都执行不了。
 
@@ -88,13 +88,21 @@ adb logcat AndroidRuntime:E *:S # 只看异常
 版本号唯一来源是 `version.properties`，`build.sh` 读它并通过 `aapt2 --version-code/--version-name` 注入，清单里不写死，避免两处漂移。
 
 ```
-versionCode=24
-versionName=1.5.1
+versionCode=25
+versionName=1.5.2
 ```
 
 改完直接 `bash build.sh`，App 内「信息」面板会显示当前安装的版本。每次发版记得 `versionCode` +1；加功能升中版本，修问题升修订号。
 
 ### 变更记录
+
+**1.5.2** —— 导航归属与日志修复
+
+- 换页时被主动取消的请求保留在原页面，标为「已取消」，不计入失败，也不再交回 WebView 重发。
+- 网络与控制台按导航编号分组，迟到的记录归回原组。原文和 DOM 在新导航开始时失效。
+- 每个进程只安装一次崩溃处理器，页面关闭时解除界面监听并取消待执行的刷新。
+- 导出的每条网络记录与日志都带本地时间（含毫秒和时区）及导航编号。编号 0 表示未归属页面。
+- 单条控制台消息最多保留 16384 个 UTF-16 代码单元，超长时显示原始长度。
 
 **1.5.1** —— 修复流式响应、跨源跳转和导出保存
 
@@ -113,7 +121,7 @@ versionName=1.5.1
 
 **1.4.0** —— 从"能看到"补到"看得懂"
 
-- **记录四态**：已接管 / 未发送 / 已探测未接管 / 失败，分别用绿、灰、橙、红。不再是满屏红 `ERR`，POST 埋点也不再被当成接口全挂。
+- **记录四态**：已接管 / 未重放 / 已探测未接管 / 失败，分别用绿、灰、橙、红。不再是满屏红 `ERR`，POST 埋点也不再被当成接口全挂。
 - **导航分段**：列表按页面分成 `#1 / #2 / #3`，换页后旧记录不丢也不混，详情页能看到"这条是在哪个页面上发的"。
 - **搜索与筛选**：网络页支持 URL / 方法 / 说明关键字和「只看失败 / 主文档」；控制台支持日志关键字和「警告+ / 错误」。tab 上显示 `1/75`，不会误以为请求只有一条。
 - **清缓存**：信息页可以清 HTTP 缓存（含 301 跳转记录）或连 Cookie 一起清。301 被永久缓存导致"服务端改了浏览器还跳老地址"时用得上。
@@ -128,8 +136,8 @@ versionName=1.5.1
 不需要 Gradle，也不需要 Android Studio。工具链是 `aapt2 + javac + d8 + zipalign + apksigner`。
 
 ```bash
-bash build.sh        # 只构建，产物在根目录 PhoneInspect.apk
-bash deploy.sh       # 构建 + 校验 + 安装到设备（推荐）
+bash build.sh        # 调试包输出到 build/PhoneInspect-debug.apk
+bash deploy.sh       # 构建、校验并安装调试包（仅用于调试设备）
 ```
 
 `deploy.sh` 存在的理由：`bash build.sh | tail -3 && adb install ...` 这种写法里，管道的退出码是 `tail` 的，**构建失败也会继续往下走**，于是把仓库里上一次残留的 APK 装到手机上，看起来像「先装了旧包再装新包」。`deploy.sh` 会检查构建退出码、比对 APK 与 `version.properties` 的版本、装完再回读设备上的 versionCode，任一步不符就中止。
@@ -137,6 +145,16 @@ bash deploy.sh       # 构建 + 校验 + 安装到设备（推荐）
 首次运行会自动调用 `bootstrap.sh` 下载 build-tools 35 与 platform 35（约 120MB）到 `sdk/`。这一步是**从 Google 官方源下载 SDK 组件**，和安装 Android Studio 里勾选的是同一批文件。
 
 依赖：JDK 11+、`curl`、`unzip`、`python3`（用于把 `classes.dex` 合进 APK，因为 Git Bash 没有 `zip`）。
+
+已有 SDK 时可运行 `python3 tests/run.py` 做本地 JVM 回归测试。测试使用临时 Android 类替身，不需要连接手机。
+
+### 本地发布签名（Windows）
+
+维护者在 Git Bash 运行 `bash build.sh unsigned`，成功后在项目根目录的 PowerShell 运行 `.\release.ps1`。脚本核对包名、版本、对齐和发布证书指纹，验签通过后才替换根目录 APK。不会上传或发布。其他开发者可直接使用调试构建。
+
+- 发布证书 SHA-256 为 `138D0015EA0632CBBCF0249B6BC39F7BBFB74166E787FC1A3DFE42A39F168F65`。
+- 发布密钥由维护者保管，不随源码分发。签名脚本不会自动创建或替换密钥。
+- 本机密码由 Windows 当前账户保护。换电脑、重置系统前请导出独立备份。在 PowerShell 运行 `.\release.ps1 -Backup 'E:\PhoneInspect-release.p12'`，将示例路径换成离线介质上的新文件名。按提示设置独立的强密码并分开保管。备份包含私钥，不能上传到认证平台或提交到仓库。
 
 ## 原理
 
@@ -162,25 +180,25 @@ WebView 拿到"看起来像正常响应"的内容并渲染
 - **主文档的 3xx 只能记不能拦**。`WebResourceResponse` 的构造器硬性禁止 300–399，会直接抛 `IllegalArgumentException: statusCode can't be in the [300, 399] range`。所以主文档遇到 3xx 只能记下真实状态码和响应头，然后 `return null` 交给 WebView 自己重新请求并跟随跳转。代价是这次重放白发一遍，好处是文档 URL 由 Chromium 维护，页面里的相对路径不会解析错。子资源的 3xx 仍由工具手动跟随，能记全链路
 - **缺 `Content-Type` 不能给 `octet-stream`**。HTML 会被当成二进制，页面静默白屏且不报错。要按扩展名兜底再嗅探内容
 - **响应头没 charset 时不能硬编码 utf-8**。国内老站大量是 GBK，得先看 `<meta charset>`，再判断是否合法 UTF-8，都不是才回落 GBK
-- **响应体不能先全读再截断**。`body().bytes()` 会把整个视频流读进内存，得边读边计数、超限立即中断返回 `null`
+- **大响应边读边传**。已知超过 4 MiB 时直接流式转发。未知长度读到超过阈值时，将已读取的前缀接回剩余流，不需要重新下载。
 - **深色渲染要三个 API 一起关**。`WebView.setForceDarkAllowed(false)` 在部分 WebView 上不生效，还得加 `WebSettings.setForceDark(FORCE_DARK_OFF)`，并给页面注入 `<meta name="color-scheme" content="light">`。否则页面会被当成深色主题渲染：`<p>` 的计算颜色是 `rgb(255,255,255)`，白底黑字的页面直接变成黑底白字
 - **软键盘的回车在部分输入法上会触发两次** `onEditorAction`，一次导航发两遍请求。`go()` 里对同一地址做了 600ms 去抖
 
 ## 已知限制
 
-- **HTTP/2 能看，HTTP/3 不能**。协议可切（自动 / 仅 h1 / 仅 h2）。但 OkHttp 从来没正式支持 QUIC，早年那个 `okhttp-quic` 分支早已废弃，所以 HTTP/3 完全看不到，QUIC 站点会退回 h2 或 h1。要看 HTTP/3 只能换 Cronet（包体积 10MB+）。
+- **HTTP/2 能看，HTTP/3 不能**。协议可切（自动 / 仅 h1 / 探测 h2）。但 OkHttp 从来没正式支持 QUIC，早年那个 `okhttp-quic` 分支早已废弃，所以 HTTP/3 完全看不到，QUIC 站点会退回 h2 或 h1。要看 HTTP/3 只能换 Cronet（包体积 10MB+）。
 - **h2 只是"能连"，不是"等同浏览器"**。`shouldInterceptRequest` 是每请求一次阻塞调用，单例 OkHttpClient 的连接池能复用连接、多路复用流，但 h2 优先级、流依赖、103 Early Hints 这些调度行为拿不回来。
 - **协议只管被拦截的请求**。POST、WebSocket、Service Worker 不走这里，仍然由 WebView 自己决定协议。
 - **拿不到 POST 请求体**。`WebResourceRequest` 不提供 body，所以非 GET 请求只记录 URL 和请求头、不重发。
-- **超大与流媒体只透传、不留内容**。超过 4MB、或 `video/` `audio/`/SSE 这类流，直接交给 WebView 边下边传，面板只保留开头 8KB——服务端只收到一次请求，但你看不到完整响应体。
-- **主文档的 3xx 不做重放**。能看到状态码和响应头，但响应体由 WebView 重新请求获取，这类跳转实际会发两次请求。
+- **超大响应与流媒体**。超过 4 MiB 或属于视频、音频、SSE 等类型时流式转发。流式文本关闭后从前 8192 字节生成预览，仍受文本预览长度限制。
+- **主文档的 3xx 只探测、不接管**。能看到状态码和响应头，但响应体由 WebView 重新请求获取，这类跳转实际会发两次请求。
 - **iframe 里的 console 收不到**。`evaluateJavascript` 只作用于主 frame，跨域 iframe 的日志拿不到。
 - **跨域 iframe 里的元素选不进去**。同源 iframe 可以，跨域只能选到 iframe 这一层。
 - **DOM 快照有失真**。不含 shadow DOM，`<input>` 的当前输入值也不在 `outerHTML` 里（那是属性不是属性值）。
 - **源码原文依赖拦截模式**。需要处于「拦截 GET」并刷新一次页面，否则「原文」视图是空的。
 - **JS 桥 `PI` 对所有页面开放**。恶意页面理论上能刷日志（有 500 条上限，风险很低）。只在调试自己的站点时用。
 - **导出走文件或分享，不写剪贴板**。记录含 `Set-Cookie`，剪贴板对其它 App 可读；分享前确认接收方可信。分享用的临时文件落在应用 cache，只保留最近 5 份。
-- **每个 GET 多一次往返**。实测 24 张同域图（每张 300ms 延迟）拦截模式 2.0s、原生 3.0s；延迟极高的网络下仍会比原生慢一点。
+- **部分回退会重复请求**。正常接管时直接将响应交给 WebView。主文档重定向、H2 探测未协商到目标协议等情况下，WebView 可能重新请求。
 - 记录只存在内存里，切后台被回收就没了，最多保留 400 条。
 
 ### 这些不打算做
@@ -203,6 +221,7 @@ app/
   java/com/phoneinspect/
     MainActivity.java           界面、WebView、三档模式、JS 桥
     Replay.java                 重发与响应头抓取（核心）
+    Navigation.java             导航编号、主文档原文与 DOM 快照
     Net.java                    数据模型与内存存储
     PanelAdapter.java           请求列表 / 日志列表
     Detail.java                 请求详情弹窗

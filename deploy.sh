@@ -9,7 +9,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE" && pwd -W 2>/dev/null || echo "$HERE")"
 BT_VER="35.0.0"
 BT="$ROOT/sdk/build-tools/$BT_VER"
-APK="$ROOT/PhoneInspect.apk"
+APK="$ROOT/build/PhoneInspect-debug.apk"
 VP="$ROOT/version.properties"
 
 case "$(uname -s)" in

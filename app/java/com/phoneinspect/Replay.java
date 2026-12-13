@@ -24,6 +24,7 @@ import javax.net.ssl.SSLSession;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
+import okhttp3.Call;
 import okhttp3.Dispatcher;
 import okhttp3.Headers;
 import okhttp3.HttpUrl;
@@ -190,6 +191,7 @@ public class Replay {
         rec.requestHeaders = dump(reqHeaders);
         long t0 = System.currentTimeMillis();
         StringBuilder chain = new StringBuilder();
+        Pending pending = new Pending(navId);
 
         try {
             // 必须放在 try 里：协议配置非法时 client() 会抛异常，
@@ -214,7 +216,16 @@ public class Replay {
                 String ck = cookieFor(current.toString());
                 if (ck != null && ck.length() > 0) rb.header("Cookie", ck);
 
-                Response resp = client.newCall(rb.build()).execute();
+                Call call = client.newCall(rb.build());
+                synchronized (ACTIVE) {
+                    if (navId != store.navigation.current().id) {
+                        pending.canceled = true;
+                        throw new IOException("Navigation changed");
+                    }
+                    pending.call = call;
+                    ACTIVE.add(pending);
+                }
+                Response resp = call.execute();
                 boolean handedOff = false;   // 流式交付后，响应体归 WebView 负责关闭
                 try {
                     int code = resp.code();
@@ -315,7 +326,7 @@ public class Replay {
                                 html = html.substring(0, 512 * 1024)
                                         + "\n\n<!-- 已截断，原始长度 " + html.length() + " 字符 -->";
                             }
-                            store.setSource(current.toString(), html);
+                            store.navigation.setSource(navId, html);
                         } catch (Throwable ignored) { }
                     }
 
@@ -334,10 +345,18 @@ public class Replay {
             chain.append("超过 ").append(MAX_HOPS).append(" 跳重定向，已放弃\n");
 
         } catch (Throwable t) {
-            if (isCancel(t)) {
-                // 换页时我们主动取消的请求：既不算失败，也不必回退给 WebView
-                // （那一页已经走了，再让它重发只会多打一次服务端）
-                return null;
+            if (pending.canceled) {
+                // null 会让 WebView 再请求一次。204 仅用于结束旧页面的加载，
+                // 不能把这个本地状态码当作服务器响应写进记录。
+                rec.kind = Net.Record.KIND_CANCELED;
+                rec.status = -1;
+                rec.note = "已取消（页面切换）";
+                rec.cost = System.currentTimeMillis() - t0;
+                rec.chain = chain.toString();
+                store.addRecord(rec);
+                return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content",
+                        java.util.Collections.singletonMap("Cache-Control", "no-store"),
+                        new ByteArrayInputStream(EMPTY));
             }
             rec.kind = Net.Record.KIND_FAILED;
             rec.status = -1;
@@ -350,6 +369,8 @@ public class Replay {
                 rec.note = "TLS 证书不受信任";
             }
             store.addRecord(rec);
+        } finally {
+            synchronized (ACTIVE) { ACTIVE.remove(pending); }
         }
         return null;
     }
@@ -480,25 +501,29 @@ public class Replay {
         }
     }
 
-    /** 换页时叫停上一页还在跑的请求：别让它们继续占并发名额和流量 */
-    public static void cancelAll() {
-        try {
-            if (CLIENT_H1 != null) CLIENT_H1.dispatcher().cancelAll();
-            if (CLIENT_H2 != null) CLIENT_H2.dispatcher().cancelAll();
-            if (CLIENT_H1_INSECURE != null) CLIENT_H1_INSECURE.dispatcher().cancelAll();
-            if (CLIENT_H2_INSECURE != null) CLIENT_H2_INSECURE.dispatcher().cancelAll();
-        } catch (Throwable ignored) { }
+    // 仅跟踪交给 WebView 前的调用。记录主动取消的原因，不依赖异常文案。
+    private static final class Pending {
+        final int navId;
+        Call call;
+        volatile boolean canceled;
+
+        Pending(int navId) { this.navId = navId; }
     }
 
-    /** 是不是被我们自己取消的（换页），这种情况不算请求失败 */
-    private static boolean isCancel(Throwable t) {
-        Throwable c = t;
-        for (int i = 0; i < 6 && c != null; i++) {
-            String m = c.getMessage();
-            if (m != null && m.contains("Canceled")) return true;
-            c = c.getCause();
+    private static final java.util.Set<Pending> ACTIVE = new java.util.HashSet<>();
+
+    static void cancelBefore(int navId) {
+        List<Call> old = new java.util.ArrayList<>();
+        synchronized (ACTIVE) {
+            for (Pending pending : ACTIVE) {
+                if (pending.navId < navId && !pending.canceled) {
+                    pending.canceled = true;
+                    old.add(pending.call);
+                }
+            }
         }
-        return false;
+        // 不在锁内执行网络操作，避免阻塞新页。
+        for (Call call : old) call.cancel();
     }
 
     private static boolean isStream(String ct) {

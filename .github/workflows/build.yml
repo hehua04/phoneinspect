@@ -32,9 +32,12 @@ jobs:
       - name: 构建
         run: bash build.sh
 
+      - name: JVM 回归测试
+        run: python3 tests/run.py
+
       - name: 上传 APK
         uses: actions/upload-artifact@v4
         with:
-          name: PhoneInspect-apk
-          path: PhoneInspect.apk
+          name: PhoneInspect-debug
+          path: build/PhoneInspect-debug.apk
           if-no-files-found: error

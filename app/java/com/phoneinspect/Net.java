@@ -26,6 +26,8 @@ public class Net {
         public static final int KIND_SKIPPED_AFTER = 2;  // 发了、有状态码，但内容没回填
         public static final int KIND_FAILED = 3;         // 抛异常
 
+        public static final int KIND_CANCELED = 4;       // 换页时主动终止
+
         /** 稳定 id，由 Store 分配；列表点击靠它反查，不受头插影响 */
         public long id = 0;
         public int kind = KIND_INTERCEPTED;
@@ -59,6 +61,10 @@ public class Net {
         public long time = System.currentTimeMillis();
     }
 
+    public static String exportPrefix(java.text.DateFormat clock, long time, int navId) {
+        return "[" + clock.format(new java.util.Date(time)) + "] [#" + navId + "] ";
+    }
+
     public static class Store {
 
         private static Store INSTANCE;
@@ -71,26 +77,18 @@ public class Net {
         public final Handler main = new Handler(Looper.getMainLooper());
         public final List<Record> records = new ArrayList<Record>();
         public final List<LogItem> logs = new ArrayList<LogItem>();
-        public Runnable netListener;
-        public Runnable logListener;
+        // 注册、解绑和调用都在主线程，旧 Activity 销毁时不能解绑新实例。
+        private Runnable listener;
+
+        public void attach(Runnable callback) { listener = callback; }
+
+        public void detach(Runnable callback) {
+            if (listener == callback) listener = null;
+        }
 
         private long recordSeq = 0;
         private long logSeq = 0;
-
-        /** 当前是第几次导航、落在哪个页面；由主文档请求触发（见 MainActivity.handle） */
-        public volatile int currentNav = 0;
-        public volatile String currentPageUrl = "";
-
-        /**
-         * 主文档请求被拦截时开一段新导航。
-         * 用"主文档请求"当分界点，而不是 onPageStarted：后者比 shouldInterceptRequest 晚，
-         * 主文档那条记录会落到上一段的末尾。
-         */
-        public synchronized int startNav(String url) {
-            currentNav = currentNav + 1;
-            currentPageUrl = url == null ? "" : url;
-            return currentNav;
-        }
+        public final Navigation navigation = new Navigation();
 
         public void addRecord(final Record r) {
             synchronized (records) {
@@ -98,24 +96,24 @@ public class Net {
                 records.add(0, r);
                 while (records.size() > 400) records.remove(records.size() - 1);
             }
-            main.post(new Runnable() {
-                public void run() {
-                    if (netListener != null) netListener.run();
-                }
-            });
+            touch();
         }
 
+        public static final int MAX_LOG = 16384;
+
         public void addLog(final LogItem l) {
+            if (l.msg.length() > MAX_LOG) {
+                String suffix = "…（已截断，原长 " + l.msg.length() + " 字符）";
+                int end = MAX_LOG - suffix.length();
+                if (Character.isHighSurrogate(l.msg.charAt(end - 1))) end--;
+                l.msg = l.msg.substring(0, end) + suffix;
+            }
             synchronized (logs) {
                 if (l.id == 0) l.id = ++logSeq;
                 logs.add(0, l);
                 while (logs.size() > 500) logs.remove(logs.size() - 1);
             }
-            main.post(new Runnable() {
-                public void run() {
-                    if (logListener != null) logListener.run();
-                }
-            });
+            touch();
         }
 
         public void clearRecords() {
@@ -124,10 +122,8 @@ public class Net {
 
         /** 只通知界面重画，不新增记录（流式响应读完后补大小用） */
         public void touch() {
-            main.post(new Runnable() {
-                public void run() {
-                    if (netListener != null) netListener.run();
-                }
+            main.post(() -> {
+                if (listener != null) listener.run();
             });
         }
 
@@ -135,25 +131,7 @@ public class Net {
         public final java.util.Set<String> insecureHosts =
                 java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
-        /** 主文档的服务器原始字节解码后的文本，来自拦截层，不是 DOM 序列化 */
-        public volatile String sourceHtml = "";
-        public volatile String sourceUrl = "";
-        /** 元素拾取器回传的格式化文本 */
         public volatile String elementInfo = "";
-        /** document.documentElement.outerHTML 快照 */
-        public volatile String domHtml = "";
-        /** DOM 快照抓取时所在的地址，用来判断它是不是当前页面的 */
-        public volatile String domUrl = "";
-
-        public void setSource(String url, String html) {
-            sourceUrl = url == null ? "" : url;
-            sourceHtml = html == null ? "" : html;
-        }
-
-        public void setDom(String url, String html) {
-            domUrl = url == null ? "" : url;
-            domHtml = html == null ? "" : html;
-        }
 
         public void setElement(String text) {
             elementInfo = text == null ? "" : text;

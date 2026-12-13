@@ -2,6 +2,10 @@
 # PhoneInspect 手工打包脚本（不依赖 Gradle / Android Studio）
 # 用法：bash build.sh
 set -u
+case "${1:-debug}" in
+  debug|unsigned) BUILD_MODE="${1:-debug}" ;;
+  *) echo "Usage: bash build.sh [debug|unsigned]"; exit 1 ;;
+esac
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE" && pwd -W 2>/dev/null || echo "$HERE")"
@@ -101,7 +105,12 @@ PY
 [ -f "$OUT/unsigned.apk" ] || exit 1
 "$BT/zipalign$EXE" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk" || exit 1
 
-echo "==> 6/6 签名"
+if [ "$BUILD_MODE" = unsigned ]; then
+  echo "==> 未签名包：$OUT/aligned.apk"
+  exit 0
+fi
+echo "==> 6/6 调试签名"
+APK="$OUT/PhoneInspect-debug.apk"
 KS="$ROOT/debug.keystore"
 if [ ! -f "$KS" ]; then
   keytool -genkeypair -keystore "$KS" -storepass android -keypass android \
@@ -112,9 +121,9 @@ fi
 java -jar "$BT/lib/apksigner.jar" sign \
   --ks "$KS" --ks-pass pass:android --key-pass pass:android \
   --ks-key-alias androiddebugkey \
-  --out "$ROOT/PhoneInspect.apk" "$OUT/aligned.apk" || exit 1
+  --out "$APK" "$OUT/aligned.apk" || exit 1
 
 echo "==> 校验"
-java -jar "$BT/lib/apksigner.jar" verify --print-certs "$ROOT/PhoneInspect.apk" | head -3
-ls -lh "$ROOT/PhoneInspect.apk"
+java -jar "$BT/lib/apksigner.jar" verify --print-certs "$APK" || exit 1
+ls -lh "$APK"
 echo "完成"

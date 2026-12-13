@@ -75,8 +75,8 @@ public class Detail {
         sb.append(nz(r.requestHeaders)).append("\n\n");
 
         head(sb, "响应");
-        String proto = (r.protocol == null || r.protocol.length() == 0) ? "HTTP/1.1" : r.protocol;
-        sb.append(proto).append(' ').append(statusOf(r));
+        if (r.protocol != null && !r.protocol.isEmpty()) sb.append(r.protocol).append(' ');
+        sb.append(statusOf(r));
         if (r.cost > 0) sb.append("    ").append(r.cost).append("ms");
         if (r.size > 0) sb.append("    ").append(r.size).append(" bytes");
         sb.append('\n');
@@ -103,7 +103,8 @@ public class Detail {
     }
 
     private static String statusOf(Net.Record r) {
-        if (r.kind == Net.Record.KIND_SKIPPED_BEFORE) return "—（未发送请求）";
+        if (r.kind == Net.Record.KIND_SKIPPED_BEFORE) return "—（未重放）";
+        if (r.kind == Net.Record.KIND_CANCELED) return "已取消";
         if (r.kind == Net.Record.KIND_FAILED) return "失败";
         return r.status < 0 ? "—" : String.valueOf(r.status);
     }
@@ -112,10 +113,12 @@ public class Detail {
     private static String kindLine(Net.Record r) {
         switch (r.kind) {
             case Net.Record.KIND_SKIPPED_BEFORE:
-                return "没有发送请求。真实请求由 WebView 自己发出，本工具没有它的响应信息。";
+                return "本工具未重放，交由 WebView 处理，无法确认响应状态。";
             case Net.Record.KIND_SKIPPED_AFTER:
                 return "请求已经发出并拿到响应，但内容没有回填给 WebView；"
                         + "WebView 会再发一次，所以服务端可能收到两次。";
+            case Net.Record.KIND_CANCELED:
+                return "换页时已停止重放，未交回 WebView 重试。服务器可能已收到请求。";
             case Net.Record.KIND_FAILED:
                 return "重放失败，已回退到 WebView 的原生请求。";
             default:

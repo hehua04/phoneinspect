@@ -21,7 +21,7 @@ import java.util.List;
  * 2. 记录带稳定 id，点击时优先用「被点那一行自己携带的 id」（View tag）反查，
  *    即使快照刚换过，打开的也一定是用户看到的那条；
  * 3. 按 navId 插入分段行，换页后的记录不会和上一页混在一起；
- * 4. 状态按四态着色：已接管（绿）/ 未发送（灰）/ 已探测未接管（橙）/ 失败（红）。
+ * 4. 状态按五态着色：已接管（绿）/ 未重放（灰）/ 已探测未接管（橙）/ 失败（红）/ 已取消（蓝灰）。
  */
 public class PanelAdapter extends BaseAdapter {
 
@@ -113,6 +113,8 @@ public class PanelAdapter extends BaseAdapter {
             synchronized (store.records) {
                 copy = new ArrayList<Net.Record>(store.records);
             }
+            // 稳定排序保留每页内部的入库顺序，迟到的记录也只产生一个页头。
+            copy.sort((a, b) -> Integer.compare(b.navId, a.navId));
             netRows.clear();
             int lastNav = Integer.MIN_VALUE;
             int shown = 0;
@@ -136,6 +138,8 @@ public class PanelAdapter extends BaseAdapter {
             synchronized (store.logs) {
                 copy = new ArrayList<Net.LogItem>(store.logs);
             }
+            // 稳定排序保留每页内部的入库顺序，迟到的记录也只产生一个页头。
+            copy.sort((a, b) -> Integer.compare(b.navId, a.navId));
             logRows.clear();
             int lastNav = Integer.MIN_VALUE;
             int shown = 0;
@@ -211,7 +215,7 @@ public class PanelAdapter extends BaseAdapter {
     }
 
     /**
-     * 点击时反查：先用行的 tag 里的 id，找不到再退回 position。
+     * 点击时反查：先用行的 tag 里的 id，没有 tag 才使用 position。
      * 这条路径不依赖「position 与 store.records 的 index 一致」这个曾经不成立的假设。
      */
     public Net.Record recordFor(View row, int pos) {
@@ -224,6 +228,7 @@ public class PanelAdapter extends BaseAdapter {
                 Row r = netRows.get(i);
                 if (r.type == Row.RECORD && r.id == id) return r.r;
             }
+            return null; // 被过滤或淘汰后，不能打开这个位置的新记录
         }
         Object o = getItem(pos);
         return o instanceof Row && ((Row) o).r != null ? ((Row) o).r : null;
@@ -361,11 +366,12 @@ public class PanelAdapter extends BaseAdapter {
     }
 
     /**
-     * 状态列。四态各自说自己的话：
+     * 状态列。
      * 有码就显示码（橙色表示"拿到了但内容没回填"），没码就说清楚是没发还是失败。
      */
     private String statusText(Net.Record r) {
         if (r.kind == Net.Record.KIND_SKIPPED_BEFORE) return "跳过";
+        if (r.kind == Net.Record.KIND_CANCELED) return "已取消";
         if (r.kind == Net.Record.KIND_FAILED) return "失败";
         return r.status < 0 ? "—" : String.valueOf(r.status);
     }
@@ -376,6 +382,8 @@ public class PanelAdapter extends BaseAdapter {
                 return 0xFF8B929E;
             case Net.Record.KIND_SKIPPED_AFTER:
                 return 0xFFFFB454;
+            case Net.Record.KIND_CANCELED:
+                return 0xFF90AEC8;
             case Net.Record.KIND_FAILED:
                 return 0xFFFF6B6B;
             default:
@@ -405,6 +413,7 @@ public class PanelAdapter extends BaseAdapter {
         if (skipped) {
             if (sb.length() > 0) sb.append(" · ");
             sb.append(note.length() > 0 ? note : kindWord(r.kind));
+            if (r.kind == Net.Record.KIND_CANCELED) sb.append(" · ").append(r.cost).append("ms");
             return sb.toString();
         }
         if (sb.length() > 0) sb.append(" · ");
@@ -419,8 +428,9 @@ public class PanelAdapter extends BaseAdapter {
 
     private String kindWord(int kind) {
         switch (kind) {
-            case Net.Record.KIND_SKIPPED_BEFORE: return "未发送请求";
+            case Net.Record.KIND_SKIPPED_BEFORE: return "未重放";
             case Net.Record.KIND_SKIPPED_AFTER: return "已探测，内容未接管";
+            case Net.Record.KIND_CANCELED: return "已取消";
             case Net.Record.KIND_FAILED: return "请求失败";
             default: return "";
         }
