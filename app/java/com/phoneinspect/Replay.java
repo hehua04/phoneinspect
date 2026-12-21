@@ -9,6 +9,9 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.SequenceInputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.nio.charset.Charset;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
@@ -25,7 +28,10 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
 import okhttp3.Call;
+import okhttp3.Connection;
 import okhttp3.Dispatcher;
+import okhttp3.EventListener;
+import okhttp3.Handshake;
 import okhttp3.Headers;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
@@ -129,7 +135,13 @@ public class Replay {
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
-                .retryOnConnectionFailure(true);
+                .retryOnConnectionFailure(true)
+                .eventListenerFactory(new EventListener.Factory() {
+                    public EventListener create(Call call) {
+                        Timing t = call.request().tag(Timing.class);
+                        return t != null ? t : EventListener.NONE;
+                    }
+                });
         if (insecure) {
             // 只对用户在弹窗里点过「继续」的站点生效，且仅存在于本次进程内
             try {
@@ -188,7 +200,8 @@ public class Replay {
         rec.navId = navId;
         rec.pageUrl = pageUrl;
         rec.requestHeaders = dump(reqHeaders);
-        long t0 = System.currentTimeMillis();
+        long t0 = System.nanoTime();
+        Timing timing = new Timing();
         StringBuilder chain = new StringBuilder();
         Pending pending = new Pending(navId);
 
@@ -214,6 +227,7 @@ public class Replay {
                 // 每一跳都重新取一次，跳转后域名/路径变了也能拿到正确的那份。
                 String ck = cookieFor(current.toString());
                 if (ck != null && ck.length() > 0) rb.header("Cookie", ck);
+                rb.tag(Timing.class, timing);
 
                 Call call = client.newCall(rb.build());
                 synchronized (ACTIVE) {
@@ -238,8 +252,7 @@ public class Replay {
                         rec.kind = Net.Record.KIND_SKIPPED_AFTER;
                         rec.note = "服务端没协商到 HTTP/2（实际 " + rec.protocol + "）";
                         rec.finalUrl = current.toString();
-                        rec.cost = System.currentTimeMillis() - t0;
-                        store.addRecord(rec);
+                        finishRecord(store, rec, timing, t0);
                         return null;
                     }
                     rec.responseHeaders = dumpResp(resp.headers());
@@ -273,8 +286,7 @@ public class Replay {
                                 ? " → 交回 WebView 自行跳转"
                                 : " → 交回 WebView 重新请求");
                         rec.finalUrl = current.toString();
-                        rec.cost = System.currentTimeMillis() - t0;
-                        store.addRecord(rec);
+                        finishRecord(store, rec, timing, t0);
                         return null;
                     }
 
@@ -290,7 +302,7 @@ public class Replay {
                         InputStream bin = body == null
                                 ? new ByteArrayInputStream(EMPTY) : body.byteStream();
                         WebResourceResponse out = handOff(bin, resp, rec, current, ct, store, t0,
-                                stream ? "流式透传（内容不进面板）"
+                                timing, stream ? "流式透传（内容不进面板）"
                                         : "边下边传（超过 " + (MAX_BODY / 1024 / 1024) + "MB）");
                         handedOff = true;
                         return out;
@@ -303,13 +315,12 @@ public class Replay {
                         InputStream joined = new SequenceInputStream(
                                 new ByteArrayInputStream(partial.toByteArray()), body.byteStream());
                         WebResourceResponse out = handOff(joined, resp, rec, current, ct, store, t0,
-                                "边下边传（长度未知且超过 " + (MAX_BODY / 1024 / 1024) + "MB）");
+                                timing, "边下边传（长度未知且超过 " + (MAX_BODY / 1024 / 1024) + "MB）");
                         handedOff = true;
                         return out;
                     }
 
                     rec.size = data.length;
-                    rec.cost = System.currentTimeMillis() - t0;
                     rec.mime = mimeOf(ct, current.toString(), data);
                     rec.finalUrl = current.toString();
                     String encoding = detectCharset(ct, data, rec.mime);
@@ -342,7 +353,7 @@ public class Replay {
                             encoding,
                             code, reason(code), clean(resp.headers()),
                             new ByteArrayInputStream(data));
-                    store.addRecord(rec);
+                    finishRecord(store, rec, timing, t0);
                     return out;
                 } finally {
                     if (!handedOff) resp.close();
@@ -357,16 +368,14 @@ public class Replay {
                 rec.kind = Net.Record.KIND_CANCELED;
                 rec.status = -1;
                 rec.note = "已取消（页面切换）";
-                rec.cost = System.currentTimeMillis() - t0;
                 rec.chain = chain.toString();
-                store.addRecord(rec);
+                finishRecord(store, rec, timing, t0);
                 return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content",
                         java.util.Collections.singletonMap("Cache-Control", "no-store"),
                         new ByteArrayInputStream(EMPTY));
             }
             rec.kind = Net.Record.KIND_FAILED;
             rec.status = -1;
-            rec.cost = System.currentTimeMillis() - t0;
             rec.chain = chain.toString();
             rec.responseHeaders = "请求失败：" + t;
             if (isSslError(t)) {
@@ -374,7 +383,7 @@ public class Replay {
                 // 由 onReceivedSslError 统一弹一次，否则会出现两个对话框
                 rec.note = "TLS 证书不受信任";
             }
-            store.addRecord(rec);
+            finishRecord(store, rec, timing, t0);
         } finally {
             synchronized (ACTIVE) { ACTIVE.remove(pending); }
         }
@@ -416,6 +425,17 @@ public class Replay {
         return sb.toString().trim();
     }
 
+    private static long elapsedMs(long t0) {
+        return Math.max(0, (System.nanoTime() - t0) / 1000000L);
+    }
+
+    /** 记下总耗时与各阶段耗时后再入库，避免界面上看到半截数据 */
+    private static void finishRecord(Net.Store store, Net.Record rec, Timing timing, long t0) {
+        rec.cost = elapsedMs(t0);
+        timing.snapshotTo(rec);
+        store.addRecord(rec);
+    }
+
     private static byte[] readCapped(ResponseBody body, ByteArrayOutputStream sink) throws IOException {
         if (body == null) return new byte[0];
         InputStream in = body.byteStream();
@@ -434,19 +454,20 @@ public class Replay {
      */
     private static WebResourceResponse handOff(InputStream data, Response resp, Net.Record rec,
                                                HttpUrl current, String ct, Net.Store store,
-                                               long t0, String note) {
+                                               long t0, Timing timing, String note) {
         rec.kind = Net.Record.KIND_INTERCEPTED;
         rec.note = note;
         rec.mime = mimeOf(ct, current.toString(), EMPTY);
         rec.finalUrl = current.toString();
-        rec.cost = System.currentTimeMillis() - t0;
+        rec.cost = elapsedMs(t0);
+        timing.snapshotTo(rec);
         rec.responseHeaders = rec.responseHeaders
                 + "\n\n(" + note + "，内容由 WebView 边读边渲染，面板只保留开头一段)";
         rec.body = new Net.Body("", "流式传输中，结束后可查看文本预览", false, true);
         WebResourceResponse out = new WebResourceResponse(rec.mime,
                 detectCharset(ct, EMPTY, rec.mime), rec.status, reason(rec.status),
                 clean(resp.headers()),
-                new TeeStream(data, resp, rec, store, isText(rec.mime), ct));
+                new TeeStream(data, resp, rec, store, isText(rec.mime), ct, t0, timing));
         store.addRecord(rec);
         return out;
     }
@@ -461,15 +482,19 @@ public class Replay {
         private final ByteArrayOutputStream head = new ByteArrayOutputStream();
         private long total;
         private boolean closed;
+        private final long t0;
+        private final Timing timing;
 
         TeeStream(InputStream in, Response resp, Net.Record rec, Net.Store store,
-                  boolean text, String ct) {
+                  boolean text, String ct, long t0, Timing timing) {
             super(in);
             this.resp = resp;
             this.rec = rec;
             this.store = store;
             this.text = text;
             this.ct = ct;
+            this.t0 = t0;
+            this.timing = timing;
         }
 
         public int read() throws IOException {
@@ -500,11 +525,110 @@ public class Replay {
             try { resp.close(); } catch (Throwable ignored) { }
             try {
                 rec.size = total;
+                // 流式响应到这里才真正读完，补上完整耗时与网络字节数
+                rec.cost = elapsedMs(t0);
+                timing.snapshotTo(rec);
                 byte[] prefix = head.toByteArray();
                 String sample = text ? new String(prefix, Charset.forName(detectCharset(ct, prefix, rec.mime))) : "";
                 store.finishStream(rec, new Net.Body(sample, text
                         ? "流式文本，仅采样前 " + prefix.length + " 字节" : "二进制流，不提供文本预览", false));
             } catch (Throwable ignored) { }
+        }
+    }
+
+    /**
+     * 每个请求一个，通过 Request.tag 挂到 Call 上，由 OkHttp 在各阶段回调里累计耗时。
+     * 事件在发起请求的线程上回调；加锁是为了流式响应关闭时从别的线程读取也能看到完整值。
+     */
+    static final class Timing extends EventListener {
+        private long callStart, dnsStart, tcpStart, tlsStart;
+        private boolean callConnected;
+        private long dnsNs, tcpNs, tlsNs, ttfbNs, wire;
+        private boolean reused;
+
+        @Override public synchronized void callStart(Call call) {
+            callStart = System.nanoTime();
+            callConnected = false;
+        }
+
+        @Override public synchronized void dnsStart(Call call, String domainName) {
+            dnsStart = System.nanoTime();
+        }
+
+        @Override public synchronized void dnsEnd(Call call, String domainName,
+                                                  List<InetAddress> inetAddressList) {
+            if (dnsStart != 0) {
+                dnsNs += System.nanoTime() - dnsStart;
+                dnsStart = 0;
+            }
+        }
+
+        @Override public synchronized void connectStart(Call call, InetSocketAddress address,
+                                                        Proxy proxy) {
+            tcpStart = System.nanoTime();
+            tlsStart = 0;
+            callConnected = true;
+        }
+
+        @Override public synchronized void secureConnectStart(Call call) {
+            long now = System.nanoTime();
+            if (tcpStart != 0) {
+                tcpNs += now - tcpStart;
+                tcpStart = 0;
+            }
+            tlsStart = now;
+        }
+
+        @Override public synchronized void secureConnectEnd(Call call, Handshake handshake) {
+            if (tlsStart != 0) {
+                tlsNs += System.nanoTime() - tlsStart;
+                tlsStart = 0;
+            }
+        }
+
+        @Override public synchronized void connectEnd(Call call, InetSocketAddress address,
+                                                      Proxy proxy, Protocol protocol) {
+            if (tcpStart != 0) {
+                tcpNs += System.nanoTime() - tcpStart;
+                tcpStart = 0;
+            }
+            tlsStart = 0;
+        }
+
+        @Override public synchronized void connectFailed(Call call, InetSocketAddress address,
+                                                         Proxy proxy, Protocol protocol, IOException ioe) {
+            tcpStart = 0;
+            tlsStart = 0;
+        }
+
+        @Override public synchronized void connectionAcquired(Call call, Connection connection) {
+            if (!callConnected) reused = true;
+        }
+
+        @Override public synchronized void responseHeadersEnd(Call call, Response response) {
+            // responseHeadersStart 在请求写完、开始读响应头时就触发，拿它算 TTFB 会把服务端等待
+            // 全算进"读取响应"。只有 responseHeadersEnd 才是响应头真正到齐的时刻。
+            if (callStart != 0) {
+                ttfbNs += Math.max(0, System.nanoTime() - callStart);
+                callStart = 0;
+            }
+        }
+
+        @Override public synchronized void responseBodyEnd(Call call, long byteCount) {
+            wire += byteCount;
+        }
+
+        synchronized void snapshotTo(Net.Record r) {
+            long now = System.nanoTime();
+            if (dnsStart != 0) { dnsNs += now - dnsStart; dnsStart = 0; }
+            if (tcpStart != 0) { tcpNs += now - tcpStart; tcpStart = 0; }
+            if (tlsStart != 0) { tlsNs += now - tlsStart; tlsStart = 0; }
+            r.dnsMs = Math.round(dnsNs / 1e6);
+            r.tcpMs = Math.round(tcpNs / 1e6);
+            r.tlsMs = Math.round(tlsNs / 1e6);
+            r.ttfbMs = Math.round(ttfbNs / 1e6);
+            r.wireSize = wire;
+            r.reused = reused;
         }
     }
 

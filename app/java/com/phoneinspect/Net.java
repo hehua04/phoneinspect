@@ -46,7 +46,18 @@ public class Net {
         public String finalUrl = "";
         public String note = "";
         public int status = -1;
-        public long cost = 0;
+        /** 总耗时，毫秒；从发起重放到响应体读完，流式响应在关闭时补全 */
+        public volatile long cost = 0;
+        /** 分阶段耗时，毫秒；多跳重定向时为各跳之和 */
+        public long dnsMs = 0;
+        public long tcpMs = 0;
+        public long tlsMs = 0;
+        /** 从发起请求到收到响应头（各跳之和） */
+        public long ttfbMs = 0;
+        /** 网络实际读到的字节数（压缩后），与 size 的解压后字节数对照 */
+        public long wireSize = 0;
+        /** 是否复用了已有连接（没有新建连接） */
+        public boolean reused = false;
         public long size = 0;
         public boolean mainFrame = false;
         public long time = System.currentTimeMillis();
@@ -114,6 +125,8 @@ public class Net {
         private long recordSeq = 0;
         private long logSeq = 0;
         public final Navigation navigation = new Navigation();
+        /** 最近几次导航的页面性能数据，仅存内存 */
+        public final Perf.Book perf = new Perf.Book();
 
         public void addRecord(final Record r) {
             synchronized (records) {

@@ -119,7 +119,9 @@ final class Detail extends Dialog {
         Net.Body body = lastBody = record.body;
         String status = statusOf(record);
         if (record.kind == Net.Record.KIND_INTERCEPTED) {
-            status += "   " + record.protocol + "   " + record.cost + " ms   " + record.size + " B";
+            boolean streaming = record.body != null && record.body.pending;
+            status += "   " + record.protocol + "   " + (streaming ? "≥" : "")
+                    + record.cost + " ms   " + record.size + " B";
         }
         summary.setText("#" + record.navId + "   " + status);
         if (pages[0] != null) pages[0].show(overview(record), CodeDocument.HEADERS, "", true);
@@ -191,6 +193,9 @@ final class Detail extends Dialog {
             sb.append("说明: ").append(r.note).append('\n');
         }
         sb.append('\n');
+
+        String timing = Perf.recordTimingText(r);
+        if (timing.length() > 0) sb.append(timing).append('\n');
 
         if (r.chain != null && r.chain.length() > 0) {
             head(sb, "重定向链");

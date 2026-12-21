@@ -10,9 +10,13 @@ stubs = {
     "WebResourceResponse": """package android.webkit;
         public class WebResourceResponse {
             private final int status;
+            private final java.io.InputStream data;
             public WebResourceResponse(String mime, String encoding, int status, String reason,
-                    java.util.Map<String,String> headers, java.io.InputStream data) {this.status=status;}
+                    java.util.Map<String,String> headers, java.io.InputStream data) {
+                this.status=status; this.data=data;
+            }
             public int getStatusCode(){return status;}
+            public java.io.InputStream getData(){return data;}
         }""",
     "BaseAdapter": "package android.widget; public class BaseAdapter {public void notifyDataSetChanged(){}}",
     "Looper": "package android.os; public class Looper {public static Looper getMainLooper(){return null;}}",

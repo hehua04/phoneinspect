@@ -62,9 +62,11 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -79,6 +81,7 @@ public class MainActivity extends Activity {
 
     private static final int REQ_EXPORT_SAVE = 1001;
     private static final String STATE_PENDING_EXPORT = "pendingExport";
+    private static final int TAB_PERF = 5;
 
     private static final String JS =
             "(function(){if(window.__PI__)return;window.__PI__=1;"
@@ -157,7 +160,43 @@ public class MainActivity extends Activity {
             + "var c=s.charCodeAt(end-1);if(end<s.length&&c>=55296&&c<=56319)end--;"
             + "PI.domChunk(ticket,s.substring(i,end));i=end;}"
             + "PI.domDone(ticket,location.href);};"
+            + "try{if(typeof PerformanceObserver!=='undefined'){window.__PI_CLS=0;"
+            + "try{new PerformanceObserver(function(l){var e=l.getEntries();"
+            + "if(e&&e.length)window.__PI_LCP=e[e.length-1].startTime;})"
+            + ".observe({type:'largest-contentful-paint',buffered:true});}catch(x){}"
+            + "try{new PerformanceObserver(function(l){var e=l.getEntries();"
+            + "for(var i=0;i<e.length;i++){var q=e[i];"
+            + "if(!q.hadRecentInput)window.__PI_CLS+=q.value;}})"
+            + ".observe({type:'layout-shift',buffered:true});}catch(x){}}"
+            + "}catch(x){}"
             + "})();";
+
+    /** 读取页面 Performance API；采集时随脚本一起下发给页面 */
+    private static final String PERF_JS =
+            "window.__PI_PERF=function(){var o={t:Date.now(),res:[]};try{"
+            + "var nt=window.performance||{};"
+            + "var nav=nt.getEntriesByType?nt.getEntriesByType('navigation'):[];"
+            + "var n=nav&&nav.length?nav[0]:null;"
+            + "if(n){o.ttfb=n.responseStart;o.di=n.domInteractive;"
+            + "o.dcl=n.domContentLoadedEventEnd;"
+            + "o.load=(n.loadEventEnd||0)>0?n.loadEventEnd:0;o.re=n.responseEnd||0;"
+            + "o.origin=nt.timeOrigin||(Date.now()-(nt.now?nt.now():0));}"
+            + "else if(nt.timing){var t=nt.timing;var s=t.navigationStart||0;o.origin=s;"
+            + "o.ttfb=t.responseStart-s;o.di=t.domInteractive-s;"
+            + "o.dcl=t.domContentLoadedEventEnd-s;"
+            + "o.load=(t.loadEventEnd>0)?t.loadEventEnd-s:0;"
+            + "o.re=t.responseEnd?t.responseEnd-s:0;}"
+            + "var p=nt.getEntriesByType?nt.getEntriesByType('paint'):[];"
+            + "for(var i=0;i<p.length;i++){"
+            + "if(p[i].name==='first-contentful-paint')o.fcp=p[i].startTime;}"
+            + "o.lcp=window.__PI_LCP||0;"
+            + "o.cls=(typeof window.__PI_CLS==='number')?window.__PI_CLS:-1;"
+            + "var r=nt.getEntriesByType?nt.getEntriesByType('resource'):[];o.total=r.length;"
+            + "var cap=Math.min(r.length,300);for(var j=0;j<cap;j++){var e=r[j];"
+            + "if(!e||!e.name||e.name.indexOf('http')!==0)continue;"
+            + "o.res.push([e.name,e.initiatorType||'',e.startTime||0,e.duration||0,"
+            + "e.transferSize||0,e.encodedBodySize||0,e.decodedBodySize||0]);}"
+            + "}catch(e){o.err=String(e);}return JSON.stringify(o);};";
 
     private static final String HOME =
             "<html><head><meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -184,13 +223,16 @@ public class MainActivity extends Activity {
             + "看标签、选择器路径、尺寸和关键样式，高亮框跟随滚动。</div></div>"
             + "<div class=card><div class=t>源码</div><div class=d>「原文」是服务器返回的原始字节，"
             + "「DOM」是 JS 执行后的序列化结果，两者对照能看出页面被改了什么。</div></div>"
+            + "<div class=card><div class=t>性能</div><div class=d>页面里程碑（TTFB / DCL / load / "
+            + "FCP / LCP / CLS）、资源瀑布与分类汇总；拦截模式下每条请求还有 "
+            + "<b>DNS / 连接 / TLS / 首字节 / 下载</b> 的分阶段耗时。</div></div>"
             + "</body></html>";
 
     private WebView web;
     private EditText urlBar;
     private LinearLayout panel;
 
-    private TextView tabNet, tabLog, tabElem, tabSrc, tabInfo;
+    private TextView tabNet, tabLog, tabElem, tabSrc, tabInfo, tabPerf;
     private TextView btnClear, btnExport, btnPick;
     private TextView elemText, chipRaw, chipDom, infoBody, expand;
     private CodeReader rawReader, domReader;
@@ -200,6 +242,12 @@ public class MainActivity extends Activity {
     private LinearLayout logView, elementView, sourceView;
     private LinearLayout netView;
     private View infoView;
+    private View perfView;
+    private TextView perfSummary;
+    private PerfWaterfallView waterfall;
+    private String perfReport = "";
+    private long pageStartNano = 0;
+    private int pageStartId = 0;
     private ListView netList, logList;
     private EditText evalInput;
     private PanelAdapter netAdapter, logAdapter;
@@ -606,11 +654,13 @@ public class MainActivity extends Activity {
         tabLog = tabBtn(PanelAdapter.TAB_LOG);
         tabElem = tabBtn(PanelAdapter.TAB_ELEM);
         tabSrc = tabBtn(PanelAdapter.TAB_SRC);
+        tabPerf = tabBtn(TAB_PERF);
         tabInfo = tabBtn(PanelAdapter.TAB_INFO);
         tabs.addView(tabNet);
         tabs.addView(tabLog);
         tabs.addView(tabElem);
         tabs.addView(tabSrc);
+        tabs.addView(tabPerf);
         tabs.addView(tabInfo);
         hs.addView(tabs);
         head.addView(hs, new LinearLayout.LayoutParams(0,
@@ -620,6 +670,7 @@ public class MainActivity extends Activity {
             public void run() {
                 store.clearRecords();
                 store.clearLogs();
+                store.perf.clear();
                 refreshCounts();
                 Toast.makeText(MainActivity.this, "已清空", Toast.LENGTH_SHORT).show();
             }
@@ -690,6 +741,9 @@ public class MainActivity extends Activity {
 
         sourceView = buildSourceView();
         content.addView(sourceView, full());
+
+        perfView = buildPerfView();
+        content.addView(perfView, full());
 
         infoView = buildInfoView();
         content.addView(infoView, full());
@@ -915,6 +969,61 @@ public class MainActivity extends Activity {
         return v;
     }
 
+    private View buildPerfView() {
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.VERTICAL);
+        v.setBackgroundColor(C_BG);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(C_SURF);
+        bar.setPadding(dp(10), 0, dp(4), 0);
+
+        TextView hint = new TextView(this);
+        hint.setText("页面指标来自 WebView · 分阶段耗时来自重放层");
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        hint.setTextColor(C_DIM);
+        hint.setSingleLine(true);
+        hint.setEllipsize(TextUtils.TruncateAt.END);
+        bar.addView(hint, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        bar.addView(smallBtn("刷新", new Runnable() {
+            public void run() {
+                collectPerf(pageStartId);
+                renderPerf();
+            }
+        }));
+        bar.addView(smallBtn("复制", new Runnable() {
+            public void run() { Detail.copy(MainActivity.this, perfReport); }
+        }));
+        v.addView(bar, lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(36)));
+
+        ScrollView sc = new ScrollView(this);
+        sc.setBackgroundColor(C_BG);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        perfSummary = new TextView(this);
+        perfSummary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        perfSummary.setTypeface(Typeface.MONOSPACE);
+        perfSummary.setTextColor(0xFFC9D1DB);
+        perfSummary.setPadding(dp(12), dp(10), dp(12), dp(4));
+        perfSummary.setLineSpacing(dp(3), 1f);
+        perfSummary.setTextIsSelectable(true);
+        box.addView(perfSummary, lp(LinearLayout.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        waterfall = new PerfWaterfallView(this);
+        box.addView(waterfall, lp(LinearLayout.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        sc.addView(box);
+        v.addView(sc, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        return v;
+    }
+
     private ScrollView buildInfoView() {
         ScrollView sc = new ScrollView(this);
         sc.setBackgroundColor(C_BG);
@@ -1087,6 +1196,17 @@ public class MainActivity extends Activity {
 
         public void onPageStarted(WebView v, String u, Bitmap f) {
             store.navigation.started(u, v.getUrl());
+            store.main.removeCallbacks(perfCollectTask);
+            Navigation.Page np = store.navigation.current();
+            boolean home = u == null || u.startsWith("about:") || u.startsWith("data:");
+            if (!home && np.id > 0) {
+                store.perf.begin(np.id, u, System.currentTimeMillis());
+                pageStartId = np.id;
+                pageStartNano = System.nanoTime();
+            } else {
+                pageStartId = 0;
+            }
+            if (tab == TAB_PERF) renderPerf();
             rawReader.clear();
             domReader.clear();
             if (tab == PanelAdapter.TAB_SRC) renderSource();
@@ -1103,6 +1223,14 @@ public class MainActivity extends Activity {
         public void onPageFinished(WebView v, String u) {
             setUrlText(u);
             inject();
+            if (pageStartId > 0) {
+                store.perf.nativeFinished(pageStartId, System.currentTimeMillis(),
+                        (System.nanoTime() - pageStartNano) / 1e6);
+                store.main.removeCallbacks(perfCollectTask);
+                store.main.postDelayed(perfCollectTask, 300);
+                store.main.postDelayed(perfCollectTask, 1800);
+                if (tab == TAB_PERF && detail == null) renderPerf();
+            }
             if (tab == PanelAdapter.TAB_SRC && u != null && u.equals(v.getUrl())) {
                 if (srcDom) captureDom();
                 else renderSource();
@@ -1225,6 +1353,113 @@ public class MainActivity extends Activity {
         web.evaluateJavascript(JS, null);
     }
 
+    // ---- 性能 ----
+
+    private final Runnable perfCollectTask = new Runnable() {
+        public void run() {
+            int id = pageStartId;
+            if (id > 0) collectPerf(id);
+        }
+    };
+
+    /** 读页面 Performance API；回调在界面线程，晚到的旧页面结果由 navId 校验丢弃 */
+    private void collectPerf(final int navId) {
+        if (web == null || navId <= 0) return;
+        if (store.navigation.current().id != navId) return;
+        web.evaluateJavascript(PERF_JS + ";(window.__PI_PERF&&window.__PI_PERF())||''",
+                new ValueCallback<String>() {
+                    public void onReceiveValue(String v) {
+                        if (v == null || v.length() == 0 || "null".equals(v)) return;
+                        String json = unescape(v);
+                        if (json == null || json.length() < 2 || json.charAt(0) != '{') return;
+                        Perf.Metrics parsed = parsePerf(json, navId);
+                        if (parsed == null) return;
+                        store.perf.applyJs(navId, parsed);
+                        if (!isDestroyed() && tab == TAB_PERF) renderPerf();
+                    }
+                });
+    }
+
+    /** 解析 PERF_JS 的 JSON：缺失或非正的里程碑视为未知（-1） */
+    private static Perf.Metrics parsePerf(String json, int navId) {
+        try {
+            JSONObject o = new JSONObject(json);
+            Perf.Metrics m = new Perf.Metrics();
+            m.navId = navId;
+            m.js = true;
+            m.collectedWall = System.currentTimeMillis();
+            double origin = o.optDouble("origin", 0);
+            m.originMs = origin > 0 ? origin : 0;
+            m.ttfbMs = positive(o.optDouble("ttfb", 0));
+            m.domInteractiveMs = positive(o.optDouble("di", 0));
+            m.dclMs = positive(o.optDouble("dcl", 0));
+            m.loadMs = positive(o.optDouble("load", 0));
+            m.responseEndMs = positive(o.optDouble("re", 0));
+            m.fcpMs = positive(o.optDouble("fcp", 0));
+            m.lcpMs = positive(o.optDouble("lcp", 0));
+            double cls = o.optDouble("cls", -1);
+            m.cls = cls >= 0 && !Double.isNaN(cls) && !Double.isInfinite(cls) ? cls : -1;
+            org.json.JSONArray arr = o.optJSONArray("res");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    org.json.JSONArray e = arr.optJSONArray(i);
+                    if (e == null || e.length() < 4) continue;
+                    Perf.Resource r = new Perf.Resource();
+                    r.url = e.optString(0, "");
+                    if (r.url.length() == 0) continue;
+                    r.initiator = e.optString(1, "");
+                    r.startMs = e.optDouble(2, 0);
+                    r.durationMs = e.optDouble(3, 0);
+                    r.transfer = (long) e.optDouble(4, 0);
+                    r.encoded = (long) e.optDouble(5, 0);
+                    r.decoded = (long) e.optDouble(6, 0);
+                    m.resources.add(r);
+                }
+            }
+            int total = o.optInt("total", 0);
+            m.resourceTotal = Math.max(total, m.resources.size());
+            return m;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static double positive(double v) {
+        return v > 0 && !Double.isNaN(v) && !Double.isInfinite(v) ? v : -1;
+    }
+
+    private void renderPerf() {
+        if (perfSummary == null || waterfall == null) return;
+        Navigation.Page cur = store.navigation.current();
+        Perf.Metrics m = cur.id > 0 ? store.perf.get(cur.id) : null;
+        if (m == null) {
+            perfReport = "还没有性能数据。\n\n"
+                    + "在地址栏加载一个网页，加载完成后这里会显示：\n"
+                    + "· 页面里程碑：TTFB / DOMContentLoaded / load / FCP / LCP / CLS\n"
+                    + "· 资源条目：数量、传输与解压大小\n"
+                    + "· 当前页请求的分类汇总与重放耗时 Top 5\n"
+                    + "· 请求瀑布图（浏览器资源计时，缺少页面指标时退回重放记录）\n\n"
+                    + "提示：三种模式都能采集页面指标；DNS / 连接 / 首字节等分阶段耗时来自"
+                    + "「拦截 GET」的重放层，见单条请求详情。";
+            perfSummary.setText(perfReport);
+            waterfall.setVisibility(View.GONE);
+            waterfall.setBars(java.util.Collections.<Perf.Bar>emptyList());
+            return;
+        }
+        List<Net.Record> recs = new ArrayList<Net.Record>();
+        synchronized (store.records) {
+            for (int i = 0; i < store.records.size(); i++) {
+                Net.Record r = store.records.get(i);
+                if (r.navId == cur.id) recs.add(r);
+            }
+        }
+        perfReport = Perf.pageReport(m, recs);
+        perfSummary.setText(perfReport);
+        List<Perf.Bar> bars = Perf.bars(m, recs);
+        waterfall.setVisibility(bars.isEmpty() ? View.GONE : View.VISIBLE);
+        waterfall.setBars(bars);
+    }
+
     private String lastGoUrl = "";
     private long lastGoAt = 0;
 
@@ -1307,9 +1542,9 @@ public class MainActivity extends Activity {
         if (t != PanelAdapter.TAB_ELEM && pickOn) togglePick();
         tab = t;
 
-        TextView[] tabs = {tabNet, tabLog, tabElem, tabSrc, tabInfo};
+        TextView[] tabs = {tabNet, tabLog, tabElem, tabSrc, tabPerf, tabInfo};
         int[] ids = {PanelAdapter.TAB_NET, PanelAdapter.TAB_LOG, PanelAdapter.TAB_ELEM,
-                PanelAdapter.TAB_SRC, PanelAdapter.TAB_INFO};
+                PanelAdapter.TAB_SRC, TAB_PERF, PanelAdapter.TAB_INFO};
         for (int i = 0; i < tabs.length; i++) {
             boolean on = (ids[i] == t);
             tabs[i].setTextColor(on ? C_ACC : C_DIM);
@@ -1321,6 +1556,7 @@ public class MainActivity extends Activity {
         logView.setVisibility(t == PanelAdapter.TAB_LOG ? View.VISIBLE : View.GONE);
         elementView.setVisibility(t == PanelAdapter.TAB_ELEM ? View.VISIBLE : View.GONE);
         sourceView.setVisibility(t == PanelAdapter.TAB_SRC ? View.VISIBLE : View.GONE);
+        perfView.setVisibility(t == TAB_PERF ? View.VISIBLE : View.GONE);
         infoView.setVisibility(t == PanelAdapter.TAB_INFO ? View.VISIBLE : View.GONE);
 
         // 导出内容同时包含网络和控制台，所以两个 tab 都应该能导出
@@ -1332,6 +1568,7 @@ public class MainActivity extends Activity {
         if (t == PanelAdapter.TAB_ELEM) renderElement();
         if (t == PanelAdapter.TAB_SRC) setSrcMode(srcDom);
         if (t == PanelAdapter.TAB_INFO) infoBody.setText(infoText());
+        if (t == TAB_PERF) collectPerf(pageStartId);
 
         refreshCounts();
     }
@@ -1349,6 +1586,8 @@ public class MainActivity extends Activity {
         int lTotal = store.logCount();
         int lVis = logAdapter == null ? lTotal : logAdapter.visibleCount();
         tabLog.setText(lVis == lTotal ? "控制台 " + lTotal : "控制台 " + lVis + "/" + lTotal);
+
+        if (tab == TAB_PERF) renderPerf();
     }
 
     // ---- 证书例外 ----
@@ -1666,6 +1905,9 @@ public class MainActivity extends Activity {
         sb.append("· 「元素」tab：开启拾取后点页面元素，可看标签、选择器路径、尺寸和关键样式。\n");
         sb.append("· 「源码」tab：原文来自拦截层拿到的服务器字节，DOM 是 JS 执行后的序列化结果。\n");
         sb.append("· 「控制台」底部输入框可直接在页面上下文执行 JS。\n");
+        sb.append("· 「性能」tab：页面里程碑来自 WebView 的 Performance API，瀑布优先用资源计时；")
+                .append("单条请求详情会给出 DNS / 连接 / TLS / 首字节 / 读取的分阶段耗时。\n");
+        sb.append("· 流式响应（大文件、流媒体）的总耗时在内容读取结束时才完整；耗时含调试层重放开销。\n");
         return sb.toString();
     }
 
@@ -1734,6 +1976,14 @@ public class MainActivity extends Activity {
                 if (r.protocol != null && r.protocol.length() > 0) {
                     sb.append("  proto=").append(r.protocol);
                 }
+                if (r.ttfbMs > 0) {
+                    sb.append("  ttfb=").append(r.ttfbMs).append("ms");
+                    if (r.dnsMs > 0) sb.append("  dns=").append(r.dnsMs).append("ms");
+                    if (r.tcpMs > 0) sb.append("  tcp=").append(r.tcpMs).append("ms");
+                    if (r.tlsMs > 0) sb.append("  tls=").append(r.tlsMs).append("ms");
+                    if (r.reused) sb.append("  reused");
+                    if (r.wireSize > 0) sb.append("  wire=").append(r.wireSize).append('B');
+                }
                 if (r.mainFrame) sb.append("  main");
                 sb.append('\n');
 
@@ -1748,6 +1998,24 @@ public class MainActivity extends Activity {
                 appendBlock(sb, "响应头", r.responseHeaders);
                 sb.append('\n');
             }
+        }
+
+        Navigation.Page pageNow = store.navigation.current();
+        Perf.Metrics pm = pageNow.id > 0 ? store.perf.get(pageNow.id) : null;
+        if (pm != null) {
+            List<Net.Record> perfRecs = new ArrayList<Net.Record>();
+            synchronized (store.records) {
+                for (int i = 0; i < store.records.size(); i++) {
+                    Net.Record r = store.records.get(i);
+                    if (r.navId == pageNow.id) perfRecs.add(r);
+                }
+            }
+            sb.append("## 性能（当前页面）\n\n");
+            String[] lines = Perf.pageReport(pm, perfRecs).split("\n");
+            for (int i = 0; i < lines.length; i++) {
+                sb.append("  ").append(lines[i]).append('\n');
+            }
+            sb.append('\n');
         }
 
         sb.append("## 控制台（按入库顺序）\n\n");
@@ -1905,7 +2173,8 @@ public class MainActivity extends Activity {
         tv.setText(t == PanelAdapter.TAB_NET ? "网络 0"
                 : t == PanelAdapter.TAB_LOG ? "控制台 0"
                 : t == PanelAdapter.TAB_ELEM ? "元素"
-                : t == PanelAdapter.TAB_SRC ? "源码" : "信息");
+                : t == PanelAdapter.TAB_SRC ? "源码"
+                : t == TAB_PERF ? "性能" : "信息");
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.setGravity(Gravity.CENTER);
         tv.setPadding(dp(9), dp(6), dp(9), dp(6));
@@ -2067,6 +2336,7 @@ public class MainActivity extends Activity {
         if (rawReader != null) rawReader.clear();
         if (domReader != null) domReader.clear();
         store.main.removeCallbacks(refreshTask);
+        store.main.removeCallbacks(perfCollectTask);
         try {
             if (web != null) {
                 web.removeJavascriptInterface("PI");

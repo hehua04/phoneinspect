@@ -1,7 +1,9 @@
 package com.phoneinspect;
 
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
 
@@ -253,6 +255,171 @@ public final class Regression {
         store.clearRecords();
     }
 
+
+    private static void perfModel() {
+        check(Perf.kindOf("text/html", false, "https://x.test/").equals("文档"), "kind doc");
+        check(Perf.kindOf("application/javascript", false, "https://x.test/a").equals("脚本"), "kind js");
+        check(Perf.kindOf("", false, "https://x.test/a.css?v=1").equals("样式"), "kind css ext");
+        check(Perf.kindOf("image/webp", false, "https://x.test/a").equals("图片"), "kind img");
+        check(Perf.kindOf("font/woff2", false, "https://x.test/a").equals("字体"), "kind font");
+        check(Perf.kindOf("text/event-stream", false, "https://x.test/a").equals("媒体"), "kind media");
+        check(Perf.kindOf("application/json", false, "https://x.test/a").equals("数据"), "kind data");
+        check(Perf.kindOf("application/octet-stream", false, "https://x.test/a.bin").equals("其他"), "kind other");
+        check(Perf.kindOf("image/png", true, "https://x.test/a").equals("文档"), "kind main");
+
+        List<Net.Record> rs = new ArrayList<>();
+        Net.Record a = new Net.Record();
+        a.navId = 7; a.mainFrame = true; a.url = "https://x.test/p"; a.mime = "text/html";
+        a.size = 100; a.wireSize = 40; a.cost = 120; a.status = 200; a.time = 1100;
+        Net.Record b = new Net.Record();
+        b.navId = 7; b.url = "https://x.test/app.js"; b.mime = "application/javascript";
+        b.size = 300; b.wireSize = 90; b.cost = 80; b.status = 200; b.time = 1200;
+        Net.Record c = new Net.Record();
+        c.navId = 7; c.url = "https://x.test/app.js"; c.mime = "application/javascript";
+        c.size = 50; c.cost = 0; c.kind = Net.Record.KIND_SKIPPED_BEFORE;
+        Net.Record d = new Net.Record();
+        d.navId = 8; d.url = "https://x.test/other.js"; d.mime = "application/javascript";
+        d.size = 999; d.cost = 999;
+        rs.add(a); rs.add(b); rs.add(c); rs.add(d);
+
+        List<Perf.Category> cats = Perf.categorize(rs, 7);
+        check(cats.size() == 2 && cats.get(0).name.equals("文档") && cats.get(0).count == 1
+                && cats.get(0).bytes == 100, "cat doc");
+        check(cats.get(1).name.equals("脚本") && cats.get(1).count == 2
+                && cats.get(1).bytes == 350 && cats.get(1).costMs == 80, "cat js");
+        List<Net.Record> top = Perf.slowest(rs, 7, 5);
+        check(top.size() == 2 && top.get(0) == a && top.get(1) == b, "slowest filter and order");
+        check(Perf.slowest(rs, 7, 1).size() == 1, "slowest limit");
+
+        Perf.Metrics m = new Perf.Metrics();
+        m.navId = 7; m.url = "https://x.test/p"; m.js = true; m.originMs = 5000;
+        m.responseEndMs = 200; m.ttfbMs = 100; m.dclMs = 400; m.loadMs = 900; m.cls = 0.05;
+        Perf.Resource r1 = new Perf.Resource();
+        r1.url = "https://x.test/app.js"; r1.initiator = "script";
+        r1.startMs = 120; r1.durationMs = 300; r1.transfer = 90; r1.decoded = 300;
+        Perf.Resource r2 = new Perf.Resource();
+        r2.url = "https://x.test/a.css"; r2.initiator = "link";
+        r2.startMs = 60; r2.durationMs = 40; r2.transfer = 20; r2.decoded = 50;
+        m.resources.add(r1); m.resources.add(r2); m.resourceTotal = 2;
+        check(Perf.barTotal(m, rs) == 3, "bar total js");
+        List<Perf.Bar> bars = Perf.bars(m, rs);
+        check(bars.size() == 3 && bars.get(0).kind.equals("文档")
+                && bars.get(1).label.equals("a.css") && bars.get(1).kind.equals("样式")
+                && bars.get(2).kind.equals("脚本"), "bars js");
+        String report = Perf.pageReport(m, rs);
+        check(report.contains("DOMContentLoaded") && report.contains("900 ms")
+                && report.contains("0.050") && report.contains("脚本")
+                && report.contains("浏览器资源计时") && report.contains("110 B / 350 B")
+                && report.contains("蓝=文档"), "report js");
+        Perf.Metrics zero = new Perf.Metrics();
+        zero.navId = 7; zero.url = "https://x.test/p"; zero.js = true; zero.responseEndMs = 50;
+        Perf.Resource zr = new Perf.Resource();
+        zr.url = "https://x.test/a.js"; zr.initiator = "script"; zr.startMs = 10; zr.durationMs = 20;
+        zero.resources.add(zr); zero.resourceTotal = 1;
+        check(Perf.pageReport(zero, null).contains("页面未提供"), "report zero sizes");
+        Net.Record mainRec = new Net.Record();
+        mainRec.navId = 7; mainRec.mainFrame = true; mainRec.cost = 23; mainRec.ttfbMs = 18;
+        rs.add(mainRec);
+        check(Perf.pageReport(m, rs).contains("主文档重放首字节 18 ms、总耗时 23 ms"), "report main replay note");
+        rs.remove(mainRec);
+
+        Perf.Metrics m2 = new Perf.Metrics();
+        m2.navId = 7; m2.url = "https://x.test/p"; m2.startedWall = 1000;
+        check(Perf.barTotal(m2, rs) == 2, "bar total fallback");
+        List<Perf.Bar> fb = Perf.bars(m2, rs);
+        check(fb.size() == 2 && fb.get(0).label.equals("p") && fb.get(0).startMs == 100
+                && fb.get(1).startMs == 200 && Math.abs(fb.get(0).durationMs - 120) < 0.001,
+                "bars fallback");
+        check(Perf.pageReport(m2, rs).contains("重放记录计时"), "report fallback");
+
+        Net.Record t = new Net.Record();
+        t.cost = 234; t.ttfbMs = 150; t.dnsMs = 12; t.tcpMs = 14; t.tlsMs = 20;
+        t.wireSize = 1200; t.size = 4800; t.reused = true;
+        String tt = Perf.recordTimingText(t);
+        check(tt.contains("234 ms") && tt.contains("12 ms") && tt.contains("TLS 20 ms")
+                && tt.contains("等待首字节 150 ms") && tt.contains("读取响应")
+                && tt.contains("84 ms")
+                && tt.contains("连接复用") && tt.contains("1.2 KB") && tt.contains("4.7 KB"),
+                "record timing");
+        check(Perf.recordTimingText(new Net.Record()).isEmpty(), "record timing empty");
+
+        Perf.Book book = new Perf.Book();
+        for (int i = 1; i <= 14; i++) book.begin(i, "u" + i, 100L * i);
+        check(book.size() == 12 && book.get(1) == null && book.get(2) == null
+                && book.get(3) != null && book.get(14) != null, "book cap");
+        book.nativeFinished(14, 1500, 321.0);
+        Perf.Metrics parsed = new Perf.Metrics();
+        parsed.js = true; parsed.ttfbMs = 50; parsed.originMs = 1400; parsed.resourceTotal = 5;
+        book.applyJs(14, parsed);
+        Perf.Metrics got = book.get(14);
+        check(got.nativeLoadMs == 321.0 && got.js && got.ttfbMs == 50 && got.loadMs == -1
+                && got.originMs == 1400 && got.startedWall == 1400, "book merge");
+    }
+
+    private static void replayTiming() throws Exception {
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        final byte[] body = repeat('a', 2048).getBytes("UTF-8");
+        server.createContext("/ok", exchange -> {
+            try {
+                Thread.sleep(80);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.createContext("/stream", exchange -> {
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            exchange.getResponseBody().write("data: hi\n\n".getBytes("UTF-8"));
+            exchange.getResponseBody().flush();
+            exchange.close();
+        });
+        server.start();
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            store.clearRecords();
+
+            Navigation.Page p1 = store.navigation.request(base + "/ok?1");
+            android.webkit.WebResourceResponse res = Replay.fetch(base + "/ok?1", null, true,
+                    store, Net.PROTO_AUTO, p1.id, p1.url);
+            check(res != null && res.getStatusCode() == 200 && store.recordCount() == 1, "timed ok");
+            Net.Record first = store.records.get(0);
+            check(first.cost >= 80 && first.ttfbMs >= 60 && first.ttfbMs <= first.cost + 2
+                    && first.size == body.length && first.wireSize > 0
+                    && first.tcpMs >= 0 && first.dnsMs >= 0, "phase breakdown");
+            check(first.cost - first.ttfbMs < 60, "download is not server wait");
+            check(!first.reused, "fresh connection");
+
+            Navigation.Page p2 = store.navigation.request(base + "/ok?2");
+            Replay.fetch(base + "/ok?2", null, true, store, Net.PROTO_AUTO, p2.id, p2.url);
+            check(store.records.get(0).reused, "connection reused");
+
+            Navigation.Page p3 = store.navigation.request(base + "/stream");
+            android.webkit.WebResourceResponse s = Replay.fetch(base + "/stream", null, false,
+                    store, Net.PROTO_AUTO, p3.id, p3.url);
+            check(s != null && s.getStatusCode() == 200, "stream response");
+            Net.Record streamRec = store.records.get(0);
+            check(streamRec.body.pending, "stream pending at handoff");
+            long handoffCost = streamRec.cost;
+            java.io.InputStream in = s.getData();
+            java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[64];
+            int n;
+            while ((n = in.read(buf)) > 0) all.write(buf, 0, n);
+            in.close();
+            check(all.toString("UTF-8").equals("data: hi\n\n"), "stream content");
+            check(!streamRec.body.pending && streamRec.size == 10
+                    && streamRec.cost >= handoffCost && streamRec.wireSize > 0,
+                    "stream finished timing");
+        } finally {
+            server.stop(0);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         crashHandler();
         groups();
@@ -261,6 +428,8 @@ public final class Regression {
         cancelOnNavigation();
         reader();
         bodies();
+        perfModel();
+        replayTiming();
         System.out.println("PASS: " + passed + " checks");
     }
 }
