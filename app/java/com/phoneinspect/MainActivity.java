@@ -169,15 +169,52 @@ public class MainActivity extends Activity {
             + "if(!q.hadRecentInput)window.__PI_CLS+=q.value;}})"
             + ".observe({type:'layout-shift',buffered:true});}catch(x){}}"
             + "}catch(x){}"
+            // 只保留最慢的 5 个任务和 10 个交互，避免长页面持续占用内存。
+            + "var tasks=null,slow=[],lo=Infinity,hi=0,events=false;"
+            + "function watch(type,add){"
+            + "try{"
+            + "var types=PerformanceObserver.supportedEntryTypes;"
+            + "if(!types||types.indexOf(type)<0)return false;"
+            + "var opts={type:type,buffered:true};"
+            + "if(type==='event')opts.durationThreshold=16;"
+            + "new PerformanceObserver(function(list){list.getEntries().forEach(add);}).observe(opts);"
+            + "return true;"
+            + "}catch(e){return false;}"
+            + "}"
+            + "function descending(a,b){return b[0]-a[0];}"
+            + "if(watch('longtask',function(e){"
+            + "var d=e.duration;if(!(d>=50))return;"
+            + "tasks.count++;tasks.total+=d;tasks.block+=d-50;"
+            + "tasks.top.push([d,e.startTime,e.name]);tasks.top.sort(descending);tasks.top.length=Math.min(5,tasks.top.length);"
+            + "}))tasks={count:0,total:0,block:0,top:[]};"
+            + "function interaction(e){"
+            + "var id=e.interactionId;if(!id||!(e.duration>0))return;"
+            + "lo=Math.min(lo,id);hi=Math.max(hi,id);"
+            + "for(var i=0;i<slow.length;i++)if(slow[i][1]===id){"
+            + "if(slow[i][0]>=e.duration)return;slow.splice(i,1);break;}"
+            + "slow.push([e.duration,id,e.name,e.startTime]);slow.sort(descending);"
+            + "if(slow.length>10)slow.pop();"
+            + "}"
+            + "if(window.PerformanceEventTiming&&'interactionId' in window.PerformanceEventTiming.prototype){"
+            + "events=watch('event',interaction);if(events)watch('first-input',interaction);}"
+            + "window.__PI_runtime=function(o){"
+            + "o.tasks=tasks;if(!events)return;"
+            + "var count=window.performance.interactionCount;"
+            + "o.estimated=typeof count!=='number';"
+            + "o.interactions=o.estimated?(hi?Math.round((hi-lo)/7)+1:0):count;"
+            + "if(slow.length)o.inp=slow[Math.min(slow.length-1,Math.floor(o.interactions/50))];"
+            + "};"
             + "})();";
 
     /** 读取页面 Performance API；采集时随脚本一起下发给页面 */
     private static final String PERF_JS =
             "window.__PI_PERF=function(){var o={t:Date.now(),res:[]};try{"
+            + "if(window.__PI_runtime)window.__PI_runtime(o);"
+            + "function phases(e){return [e.domainLookupStart,e.domainLookupEnd,e.connectStart,e.secureConnectionStart,e.connectEnd,e.requestStart,e.responseStart,e.responseEnd];}"
             + "var nt=window.performance||{};"
             + "var nav=nt.getEntriesByType?nt.getEntriesByType('navigation'):[];"
             + "var n=nav&&nav.length?nav[0]:null;"
-            + "if(n){o.ttfb=n.responseStart;o.di=n.domInteractive;"
+            + "if(n){o.doc=phases(n);o.ttfb=n.responseStart;o.di=n.domInteractive;"
             + "o.dcl=n.domContentLoadedEventEnd;"
             + "o.load=(n.loadEventEnd||0)>0?n.loadEventEnd:0;o.re=n.responseEnd||0;"
             + "o.origin=nt.timeOrigin||(Date.now()-(nt.now?nt.now():0));}"
@@ -195,7 +232,7 @@ public class MainActivity extends Activity {
             + "var cap=Math.min(r.length,300);for(var j=0;j<cap;j++){var e=r[j];"
             + "if(!e||!e.name||e.name.indexOf('http')!==0)continue;"
             + "o.res.push([e.name,e.initiatorType||'',e.startTime||0,e.duration||0,"
-            + "e.transferSize||0,e.encodedBodySize||0,e.decodedBodySize||0]);}"
+            + "e.transferSize||0,e.encodedBodySize||0,e.decodedBodySize||0,phases(e)]);}"
             + "}catch(e){o.err=String(e);}return JSON.stringify(o);};";
 
     private static final String HOME =
@@ -981,7 +1018,7 @@ public class MainActivity extends Activity {
         bar.setPadding(dp(10), 0, dp(4), 0);
 
         TextView hint = new TextView(this);
-        hint.setText("页面指标来自 WebView · 分阶段耗时来自重放层");
+        hint.setText("交互后点刷新 · 点瀑布行看详情");
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         hint.setTextColor(C_DIM);
         hint.setSingleLine(true);
@@ -1015,6 +1052,21 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
         waterfall = new PerfWaterfallView(this);
+        waterfall.onBar = row -> {
+            AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                    .setTitle(row.kind + " · " + Perf.ms(row.durationMs))
+                    .setMessage(row.description())
+                    .setNegativeButton("关闭", null)
+                    .setNeutralButton("复制", (d, which) -> Detail.copy(this, row.description()));
+            if (row.record != null) dialog.setPositiveButton("请求详情", (d, which) -> {
+                if (detail != null) return;
+                detail = Detail.show(this, row.record, () -> {
+                    detail = null;
+                    if (!isDestroyed() && !isFinishing()) refreshCounts();
+                });
+            });
+            dialog.show();
+        };
         box.addView(waterfall, lp(LinearLayout.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -1399,6 +1451,25 @@ public class MainActivity extends Activity {
             m.lcpMs = positive(o.optDouble("lcp", 0));
             double cls = o.optDouble("cls", -1);
             m.cls = cls >= 0 && !Double.isNaN(cls) && !Double.isInfinite(cls) ? cls : -1;
+            m.documentTiming = timing(o.optJSONArray("doc"));
+            Perf.RuntimeStats stats = m.runtime;
+            JSONObject tasks = o.optJSONObject("tasks");
+            if (tasks != null) {
+                stats.count = tasks.optInt("count", -1);
+                stats.total = tasks.optDouble("total", 0);
+                stats.blocking = tasks.optDouble("block", 0);
+                org.json.JSONArray top = tasks.optJSONArray("top");
+                for (int i = 0; top != null && i < Math.min(5, top.length()); i++) {
+                    org.json.JSONArray item = top.optJSONArray(i);
+                    if (item != null) stats.slowest.add(new Perf.Sample(item.optDouble(0, 0),
+                            item.optDouble(1, 0), item.optString(2, "")));
+                }
+            }
+            stats.interactions = o.optInt("interactions", -1);
+            stats.estimated = o.optBoolean("estimated", false);
+            org.json.JSONArray inp = o.optJSONArray("inp");
+            if (inp != null) stats.inp = new Perf.Sample(inp.optDouble(0, 0),
+                    inp.optDouble(3, 0), inp.optString(2, ""));
             org.json.JSONArray arr = o.optJSONArray("res");
             if (arr != null) {
                 for (int i = 0; i < arr.length(); i++) {
@@ -1413,6 +1484,7 @@ public class MainActivity extends Activity {
                     r.transfer = (long) e.optDouble(4, 0);
                     r.encoded = (long) e.optDouble(5, 0);
                     r.decoded = (long) e.optDouble(6, 0);
+                    r.timing = timing(e.optJSONArray(7));
                     m.resources.add(r);
                 }
             }
@@ -1422,6 +1494,13 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    private static double[] timing(org.json.JSONArray values) {
+        if (values == null || values.length() != 8) return null;
+        double[] times = new double[8];
+        for (int i = 0; i < times.length; i++) times[i] = values.optDouble(i, 0);
+        return times;
     }
 
     private static double positive(double v) {
@@ -1436,11 +1515,12 @@ public class MainActivity extends Activity {
             perfReport = "还没有性能数据。\n\n"
                     + "在地址栏加载一个网页，加载完成后这里会显示：\n"
                     + "· 页面里程碑：TTFB / DOMContentLoaded / load / FCP / LCP / CLS\n"
+                    + "· 长任务与交互延迟 INP（交互后点刷新）\n"
                     + "· 资源条目：数量、传输与解压大小\n"
                     + "· 当前页请求的分类汇总与重放耗时 Top 5\n"
                     + "· 请求瀑布图（浏览器资源计时，缺少页面指标时退回重放记录）\n\n"
                     + "提示：三种模式都能采集页面指标；DNS / 连接 / 首字节等分阶段耗时来自"
-                    + "「拦截 GET」的重放层，见单条请求详情。";
+                    + "浏览器或重放层，点瀑布图查看详情。";
             perfSummary.setText(perfReport);
             waterfall.setVisibility(View.GONE);
             waterfall.setBars(java.util.Collections.<Perf.Bar>emptyList());
@@ -1454,7 +1534,7 @@ public class MainActivity extends Activity {
             }
         }
         perfReport = Perf.pageReport(m, recs);
-        perfSummary.setText(perfReport);
+        perfSummary.setText(PerfWaterfallView.colorLegend(perfReport));
         List<Perf.Bar> bars = Perf.bars(m, recs);
         waterfall.setVisibility(bars.isEmpty() ? View.GONE : View.VISIBLE);
         waterfall.setBars(bars);
@@ -1905,7 +1985,7 @@ public class MainActivity extends Activity {
         sb.append("· 「元素」tab：开启拾取后点页面元素，可看标签、选择器路径、尺寸和关键样式。\n");
         sb.append("· 「源码」tab：原文来自拦截层拿到的服务器字节，DOM 是 JS 执行后的序列化结果。\n");
         sb.append("· 「控制台」底部输入框可直接在页面上下文执行 JS。\n");
-        sb.append("· 「性能」tab：页面里程碑来自 WebView 的 Performance API，瀑布优先用资源计时；")
+        sb.append("· 「性能」tab：页面里程碑来自 WebView 的 Performance API，交互后刷新查看长任务和 INP；")
                 .append("单条请求详情会给出 DNS / 连接 / TLS / 首字节 / 读取的分阶段耗时。\n");
         sb.append("· 流式响应（大文件、流媒体）的总耗时在内容读取结束时才完整；耗时含调试层重放开销。\n");
         return sb.toString();

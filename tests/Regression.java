@@ -310,7 +310,31 @@ public final class Regression {
         check(report.contains("DOMContentLoaded") && report.contains("900 ms")
                 && report.contains("0.050") && report.contains("脚本")
                 && report.contains("浏览器资源计时") && report.contains("110 B / 350 B")
-                && report.contains("蓝=文档"), "report js");
+                && report.contains("紫 DNS"), "report js");
+        r1.timing = new double[]{122, 125, 125, 132, 150, 151, 340, 420};
+        check(Perf.bars(m, rs).get(2).record == null, "duplicate records ambiguous");
+        rs.remove(c);
+        Perf.Bar js = Perf.bars(m, rs).get(2);
+        check(js.record == b && js.phases.size() == 5 && js.phases.get(0).begin == 2
+                && js.description().contains("TLS  18 ms"), "browser phases and request link");
+        b.ttfbMs = 55;
+        Perf.Bar intercepted = Perf.bars(m, rs).get(2);
+        check(intercepted.durationMs == 300 && intercepted.phaseSpan() == 80
+                && intercepted.phases.size() == 2 && intercepted.phases.get(0).end == 55
+                && intercepted.description().contains("重放总计  80 ms"), "replay proportions on browser axis");
+        b.ttfbMs = 0;
+        r2.timing = new double[]{0,0,0,0,0,0,0,100};
+        check(Perf.bars(m, rs).get(1).phases.isEmpty(), "opaque cross origin");
+        m.resources.add(r1);
+        check(Perf.bars(m, rs).get(2).record == null, "duplicate resource ambiguous");
+        m.resources.remove(2);
+        rs.add(c);
+        m.runtime.count = 1; m.runtime.total = 90; m.runtime.blocking = 40;
+        m.runtime.slowest.add(new Perf.Sample(90, 10, "self"));
+        m.runtime.interactions = 2; m.runtime.inp = new Perf.Sample(160, 100, "click");
+        String runtime = Perf.pageReport(m, rs);
+        check(runtime.contains("160 ms  click") && runtime.contains("90 ms  self")
+                && runtime.contains("累计时间  40 ms"), "runtime summary");
         Perf.Metrics zero = new Perf.Metrics();
         zero.navId = 7; zero.url = "https://x.test/p"; zero.js = true; zero.responseEndMs = 50;
         Perf.Resource zr = new Perf.Resource();
@@ -335,6 +359,12 @@ public final class Regression {
         Net.Record t = new Net.Record();
         t.cost = 234; t.ttfbMs = 150; t.dnsMs = 12; t.tcpMs = 14; t.tlsMs = 20;
         t.wireSize = 1200; t.size = 4800; t.reused = true;
+        Perf.Bar replay = new Perf.Bar();
+        replay.durationMs = t.cost;
+        replay.replayTiming(t, true);
+        check(replay.phases.size() == 5 && replay.phases.get(3).begin == 46
+                && replay.phases.get(3).end == 150 && replay.phases.get(4).end == 234,
+                "replay TTFB includes connection");
         String tt = Perf.recordTimingText(t);
         check(tt.contains("234 ms") && tt.contains("12 ms") && tt.contains("TLS 20 ms")
                 && tt.contains("等待首字节 150 ms") && tt.contains("读取响应")

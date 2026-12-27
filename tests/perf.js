@@ -15,6 +15,7 @@ class FakeObserver {
     constructor(cb) { this.cb = cb; observers.push(this); }
     observe(opts) { this.type = opts.type; this.opts = opts; }
 }
+FakeObserver.supportedEntryTypes = ['longtask', 'event', 'first-input'];
 const resources = [
     {name: 'https://example.test/app.js', initiatorType: 'script', startTime: 120.5, duration: 300.2, transferSize: 900, encodedBodySize: 800, decodedBodySize: 2000},
     {name: 'https://example.test/a.css', initiatorType: 'link', startTime: 60, duration: 40, transferSize: 20, encodedBodySize: 18, decodedBodySize: 50},
@@ -41,10 +42,12 @@ const document = new EventTarget();
 document.head = {appendChild() {}};
 document.documentElement = {style: {}, appendChild() {}};
 document.createElement = () => ({style: {}});
+window.PerformanceEventTiming = class { get interactionId() { return 0; } };
 const ctx = {window, document, performance, PerformanceObserver: FakeObserver, console: console_,
     getComputedStyle: () => ({}), PI: {log() {}, element() {}, domChunk() {}, domDone() {}}};
 vm.runInNewContext(javaString('JS'), ctx);
-assert.equal(observers.length, 2, 'paint observers installed once');
+vm.runInNewContext(javaString('JS'), ctx);
+assert.equal(observers.length, 5, 'observers installed once');
 assert.equal(observers[0].opts.buffered, true);
 observers.find(o => o.type === 'largest-contentful-paint').cb({getEntries: () => [{startTime: 640}]});
 const shift = observers.find(o => o.type === 'layout-shift');
@@ -79,4 +82,31 @@ performance.nav = [{responseStart: 0, domInteractive: 0, domContentLoadedEventEn
 const early = JSON.parse(window.__PI_PERF());
 assert.equal(early.ttfb, 0);
 assert.equal(early.load, 0);
-console.log('PASS: perf collects milestones, resources and observers');
+const read = () => JSON.parse(window.__PI_PERF());
+const fire = (type, ...entries) => observers.find(o => o.type === type).cb({getEntries: () => entries});
+assert.equal(out.tasks.count, 0);
+assert.equal(out.interactions, 0);
+assert.equal(out.inp, undefined);
+assert.equal(observers.find(o => o.type === 'event').opts.durationThreshold, 16);
+fire('longtask', ...[30, 50, 55, 80, 100, 70, 140].map(duration => ({duration, startTime: 12, name: 'self'})));
+assert.deepEqual(read().tasks, {count: 6, total: 495, block: 195,
+    top: [140,100,80,70,55].map(d => [d,12,'self'])});
+const event = (interactionId, duration) => ({interactionId, duration, name: 'click', startTime: 123});
+fire('first-input', event(7, 40));
+fire('event', event(0, 900), event(7, 320), event(7, 240), event(14, 160));
+assert.deepEqual(read().inp, [320,7,'click',123]);
+assert.equal(read().interactions, 2);
+performance.interactionCount = 50;
+assert.equal(read().inp[0], 160, 'skip one outlier per 50 interactions');
+assert.equal(read().estimated, false);
+Object.assign(resources[0], {domainLookupStart: 122, domainLookupEnd: 125, connectStart: 125,
+    secureConnectionStart: 132, connectEnd: 150, requestStart: 151, responseStart: 340, responseEnd: 420.7});
+assert.deepEqual(read().res[0][7], [122,125,125,132,150,151,340,420.7]);
+const old = {window: Object.assign(new EventTarget(), {performance}), document, console: console_};
+vm.runInNewContext(javaString('JS'), old);
+vm.runInNewContext(javaString('PERF_JS'), old);
+const unsupported = JSON.parse(old.window.__PI_PERF());
+assert.equal(unsupported.tasks, null);
+assert.equal(unsupported.interactions, undefined);
+assert.equal(unsupported.res.length, 2);
+console.log('PASS: milestones, resource phases, long tasks, INP and legacy fallback');

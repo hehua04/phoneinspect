@@ -29,6 +29,49 @@ public final class Perf {
         public long transfer;
         public long encoded;
         public long decoded;
+        public double[] timing;
+    }
+
+    static final class Sample {
+        final double duration, start;
+        final String name;
+
+        Sample(double duration, double start, String name) {
+            this.duration = duration;
+            this.start = start;
+            this.name = name;
+        }
+
+        public String toString() {
+            return ms(duration) + "  " + name + "  @" + ms(start);
+        }
+    }
+
+    static final class RuntimeStats {
+        int count = -1, interactions = -1;
+        boolean estimated;
+        double total, blocking;
+        final List<Sample> slowest = new ArrayList<Sample>();
+        Sample inp;
+
+        void appendTo(StringBuilder sb) {
+            sb.append("\n运行时（交互后点「刷新」更新）\n  INP  ");
+            if (interactions < 0) sb.append("当前内核不支持或采集不可用");
+            else {
+                sb.append(inp == null ? "暂无有效样本" : inp.toString());
+                sb.append("\n  交互次数  ").append(estimated ? "约 " : "").append(interactions);
+            }
+            sb.append("\n  长任务  ");
+            if (count < 0) sb.append("当前内核不支持或采集不可用");
+            else {
+                sb.append(count).append(" 次");
+                if (count > 0) sb.append(" · 共 ").append(ms(total))
+                        .append("\n  超出每次 50 ms 的累计时间  ").append(blocking == 0 ? "0 ms" : ms(blocking));
+                if (!slowest.isEmpty()) sb.append("\n  最慢任务（耗时 / 来源 / 开始时间）");
+                for (Sample sample : slowest) sb.append("\n    ").append(sample);
+            }
+            sb.append('\n');
+        }
     }
 
     /** 一次导航的性能数据：原生回调时间 + 从页面 Performance API 取到的指标 */
@@ -51,6 +94,8 @@ public final class Perf {
         public double cls = -1;
         public double responseEndMs = -1;
         public boolean js;
+        RuntimeStats runtime = new RuntimeStats();
+        double[] documentTiming;
         /** 页面报告的资源条目总数；resources 最多保留前 300 条 */
         public int resourceTotal;
         public long collectedWall;
@@ -78,6 +123,81 @@ public final class Perf {
         public String kind = "";
         public double startMs;
         public double durationMs;
+        String url;
+        Net.Record record;
+        Resource resource;
+        boolean replay;
+        double replayMs;
+
+        double phaseSpan() { return replayMs > 0 ? replayMs : durationMs; }
+        final List<Phase> phases = new ArrayList<Phase>();
+
+        private void phase(int index, double from, double to) {
+            double begin = Math.max(0, from);
+            double end = Math.min(phaseSpan(), to);
+            if (end > begin) phases.add(new Phase(index, begin, end));
+        }
+
+        // Resource Timing 的绝对时间戳转为条内偏移，空隙保留为灰色。
+        void browserTiming(double[] t) {
+            if (t == null) return;
+            double dns = t[0], dnsEnd = t[1], connect = t[2], tls = t[3], connected = t[4];
+            double request = t[5], response = t[6], end = t[7];
+            if (response <= 0) return; // 跨域未公开计时
+            if (dns >= startMs) phase(0, dns - startMs, dnsEnd - startMs);
+            if (connect >= startMs) {
+                boolean secure = tls > 0 && tls >= connect && tls <= connected;
+                phase(1, connect - startMs, (secure ? tls : connected) - startMs);
+                if (secure) phase(2, tls - startMs, connected - startMs);
+            }
+            if (request > 0) phase(3, request - startMs, response - startMs);
+            phase(4, response - startMs, end - startMs);
+        }
+
+        void replayTiming(Net.Record r, boolean replayOnly) {
+            replay = replayOnly;
+            record = r;
+            replayMs = r.cost;
+            phases.clear();
+            // 重放 TTFB 已包含 DNS、TCP 和 TLS，多跳时按阶段合并。
+            if (r.ttfbMs <= 0) return;
+            double dns = Math.min(r.ttfbMs, r.dnsMs);
+            double tcp = Math.min(r.ttfbMs, dns + r.tcpMs);
+            double tls = Math.min(r.ttfbMs, tcp + r.tlsMs);
+            phase(0, 0, dns);
+            phase(1, dns, tcp);
+            phase(2, tcp, tls);
+            phase(3, tls, r.ttfbMs);
+            phase(4, r.ttfbMs, replayMs);
+        }
+
+        String description() {
+            StringBuilder sb = new StringBuilder(url);
+            sb.append(replay ? "\n\n重放计时（按阶段汇总）" : "\n\n浏览器计时")
+                    .append("\n开始  ").append(startMs == 0 ? "0 ms" : ms(startMs))
+                    .append("\n总计  ").append(ms(durationMs));
+            if (resource != null && resource.transfer > 0)
+                sb.append("\n传输  ").append(bytes(resource.transfer));
+            if (!replay && replayMs > 0)
+                sb.append("\n分色按重放耗时占比 · 重放总计  ").append(ms(replayMs));
+            if (phases.isEmpty()) sb.append("\n未提供分阶段计时");
+            for (Phase part : phases) sb.append('\n').append(PHASE_NAMES[part.index])
+                    .append("  ").append(ms(part.end - part.begin));
+            return sb.toString();
+        }
+    }
+
+    static final String[] PHASE_NAMES = {"DNS", "连接", "TLS", "请求与等待", "读取响应"};
+
+    static final class Phase {
+        final int index;
+        final double begin, end;
+
+        Phase(int index, double begin, double end) {
+            this.index = index;
+            this.begin = begin;
+            this.end = end;
+        }
     }
 
     /**
@@ -126,6 +246,8 @@ public final class Perf {
             m.fcpMs = parsed.fcpMs;
             m.lcpMs = parsed.lcpMs;
             m.cls = parsed.cls;
+            m.runtime = parsed.runtime;
+            m.documentTiming = parsed.documentTiming;
             m.responseEndMs = parsed.responseEndMs;
             m.resourceTotal = parsed.resourceTotal;
             m.collectedWall = parsed.collectedWall;
@@ -263,14 +385,19 @@ public final class Perf {
             doc.kind = "文档";
             doc.startMs = 0;
             doc.durationMs = m.responseEndMs > 0 ? m.responseEndMs : Math.max(m.ttfbMs, 0);
+            doc.url = m.url;
+            doc.browserTiming(m.documentTiming);
             out.add(doc);
             for (int i = 0; i < m.resources.size(); i++) {
                 Resource r = m.resources.get(i);
                 Bar b = new Bar();
+                b.url = r.url;
+                b.resource = r;
                 b.label = shortName(r.url);
                 b.kind = initiatorKind(r.initiator, r.url);
                 b.startMs = Math.max(0, r.startMs);
                 b.durationMs = Math.max(0, r.durationMs);
+                b.browserTiming(r.timing);
                 out.add(b);
             }
         } else if (recs != null) {
@@ -284,6 +411,8 @@ public final class Perf {
                 b.kind = kindOf(r);
                 b.startMs = Math.max(0, r.time - origin);
                 b.durationMs = r.cost;
+                b.url = u;
+                b.replayTiming(r, true);
                 out.add(b);
             }
         }
@@ -292,6 +421,32 @@ public final class Perf {
                 return Double.compare(a.startMs, b.startMs);
             }
         });
+        // 同一 URL 重复出现时不能仅凭 URL 确认对应的网络记录。
+        if (jsBars(m) && recs != null) {
+            for (int i = 0; i < Math.min(BAR_LIMIT, out.size()); i++) {
+                Bar bar = out.get(i);
+                if (bar.resource != null && m.resourceTotal > 300) continue;
+                boolean duplicate = false;
+                for (Bar other : out) {
+                    if (other != bar && (other.resource == null) == (bar.resource == null)
+                            && bar.url.equals(other.url)) { duplicate = true; break; }
+                }
+                if (duplicate) continue;
+                for (Net.Record r : recs) {
+                    if (r == null || r.navId != m.navId || r.mainFrame != (bar.resource == null)) continue;
+                    if (!bar.url.equals(r.url) && !bar.url.equals(r.finalUrl)) continue;
+                    if (bar.record != null) { bar.record = null; break; }
+                    bar.record = r;
+                }
+                // WebView 将拦截层等待也算作读取。保留浏览器时间轴，按重放各阶段占比分色。
+                Net.Record matched = bar.record;
+                if (matched != null && matched.kind == Net.Record.KIND_INTERCEPTED
+                        && matched.ttfbMs > 0 && matched.cost > 0
+                        && (matched.body == null || !matched.body.pending)) {
+                    bar.replayTiming(matched, false);
+                }
+            }
+        }
         if (out.size() > BAR_LIMIT) return new ArrayList<Bar>(out.subList(0, BAR_LIMIT));
         return out;
     }
@@ -397,6 +552,7 @@ public final class Perf {
             if (m.lcpMs >= 0) sb.append("  最大内容 LCP      ").append(ms(m.lcpMs)).append('\n');
             sb.append("  load              ").append(ms(m.loadMs)).append('\n');
             if (m.cls >= 0) sb.append("  布局偏移 CLS      ").append(String.format(Locale.US, "%.3f", m.cls)).append('\n');
+            m.runtime.appendTo(sb);
         } else {
             sb.append("\n里程碑  尚未取得页面指标（等待加载完成，或点右上角「刷新」）\n");
         }
@@ -452,10 +608,10 @@ public final class Perf {
                     .append(" · 共 ").append(totalBars).append(" 条");
             if (totalBars > BAR_LIMIT) sb.append("（画前 ").append(BAR_LIMIT).append(" 条）");
             sb.append('\n');
-            sb.append("  颜色  蓝=文档 · 橙=脚本 · 紫=样式 · 绿=图片 · 粉=字体 · 青=请求/数据 · 灰=其他\n");
+            sb.append("  点行查看详情 · 紫 DNS · 蓝 连接 · 粉 TLS · 橙 等待 · 绿 读取 · 灰 其他或未知\n");
         }
 
-        sb.append("\n提示：拦截模式下页面 TTFB 偏小、资源条目不报大小；耗时含调试层开销；"
+        sb.append("\n提示：已匹配的拦截请求按重放耗时占比分色，条长仍为页面计时。拦截模式下页面 TTFB 偏小、资源条目不报大小；耗时含调试层开销；"
                 + "流式响应读取结束后才有完整耗时；CLS 为简化累计值。\n");
         return sb.toString();
     }
