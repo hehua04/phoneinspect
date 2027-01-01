@@ -17,7 +17,10 @@ import okhttp3.EventListener;
 /** One user-initiated run. The DNS snapshot and all sockets belong to the same Android network. */
 final class NetLab {
     interface Sink {
-        void row(String title, String detail, long[] phases, boolean error);
+        default void row(String title, String detail, long[] phases, boolean error) {
+            row(title, detail, phases, error, null);
+        }
+        void row(String title, String detail, long[] phases, boolean error, TlsInfo tls);
         void progress(String label);
         void finish(String status);
     }
@@ -61,6 +64,14 @@ final class NetLab {
     private long fastest = Long.MAX_VALUE, slowest;
     private String fastestAddress;
     private String reuse = "";
+    private final Set<String> fingerprints = new HashSet<>();
+    private int certificates;
+
+    static String comparison(int samples, int unique) {
+        if (samples < 2) return "可比证书不足两份";
+        return samples + " 个地址 · " + (unique == 1 ? "站点证书相同"
+                : unique + " 种站点证书，CDN 节点或证书轮换可能导致差异");
+    }
     private static final int LIMIT = 1024 * 1024;
     private static long now() { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime()); }
 
@@ -129,6 +140,7 @@ final class NetLab {
                     String summary = "逐 IP · " + ipCount + " 个地址，失败 " + ipFailed + " 个";
                     if (fastestAddress != null) summary += "\n本轮最快 " + fastestAddress + " · " + fastest + " ms";
                     if (ipCount - ipFailed > 1) summary += "，最慢 " + slowest + " ms";
+                    if (url.isHttps()) summary += "\n" + comparison(certificates, fingerprints.size());
                     sink.row("地址对照", summary, null, ipFailed > 0);
                 }
                 sink.finish("完成 " + ok + " 次 · 失败 " + failed + " 次" + reuse);
@@ -172,7 +184,9 @@ final class NetLab {
                 if (!valid()) { current = null; return; }
                 int count = 0;
                 boolean error = false;
+                Handshake handshake = null;
                 try (Response response = call.execute()) {
+                    handshake = response.handshake();
                     InputStream in = response.body().byteStream();
                     byte[] buf = new byte[8192];
                     while (count < LIMIT) {
@@ -183,14 +197,21 @@ final class NetLab {
                     trace.line(count + " B" + (count == LIMIT ? " · 已达读取上限" : ""));
                 } catch (IOException e) {
                     error = true;
+                    String why = TlsInfo.failure(e);
+                    if (!why.isEmpty() && trace.log.indexOf(why) < 0) trace.line(why);
                     trace.line(trace.stage + "失败 · " + e.getClass().getSimpleName());
                 } finally { current = null; }
                 if (!valid()) return;
                 long elapsed = now() - trace.begin;
+                TlsInfo info = TlsInfo.peer(handshake, "主动诊断 · " + url.host(), false);
                 if (error) failed++; else ok++;
                 if (i == 1 && !error) reuse = trace.reused ? " · 已复用连接" : " · 再次建连";
                 if (singleAddress) {
                     ipCount++;
+                    if (info != null && !info.fingerprint.isEmpty()) {
+                        certificates++;
+                        fingerprints.add(info.fingerprint);
+                    }
                     if (error) ipFailed++;
                     else {
                         if (elapsed < fastest) {
@@ -201,7 +222,7 @@ final class NetLab {
                     }
                 }
                 if ("等待响应头".equals(trace.stage)) trace.wait += Math.max(0, trace.begin + elapsed - trace.sent);
-                sink.row(name + "  ·  " + elapsed + " ms", trace.describe(elapsed), trace.phases(elapsed), error);
+                sink.row(name + "  ·  " + elapsed + " ms", trace.describe(elapsed), trace.phases(elapsed), error, info);
                 if (error) return;
             }
         } finally { pool.evictAll(); }
@@ -230,6 +251,8 @@ final class NetLab {
             long ms = now() - start;
             if (secure == 0) tcp += ms;
             else if ("TLS".equals(stage)) tls += now() - secure;
+            String why = TlsInfo.failure(e);
+            if (!why.isEmpty()) line(why);
             line(stage + " 阶段失败 · 尝试 " + ms + " ms · " + e.getClass().getSimpleName());
         }
         @Override public void connectionAcquired(Call c, Connection conn) {

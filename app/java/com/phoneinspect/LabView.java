@@ -172,8 +172,8 @@ final class LabView extends LinearLayout {
             private void send(Runnable update) {
                 host.runOnUiThread(() -> { if (active == run) update.run(); });
             }
-            public void row(String title, String detail, long[] phases, boolean error) {
-                send(() -> addResult(title, detail, phases, error));
+            public void row(String title, String detail, long[] phases, boolean error, TlsInfo tls) {
+                send(() -> addResult(title, detail, phases, error, tls));
             }
             public void progress(String text) { send(() -> status.setText("测试中 · " + text)); }
             public void finish(String text) { send(() -> done(text)); }
@@ -184,7 +184,7 @@ final class LabView extends LinearLayout {
         new Thread(active::run, "PhoneInspect-NetLab").start();
     }
 
-    private void addResult(String title, String detail, long[] phases, boolean error) {
+    private void addResult(String title, String detail, long[] phases, boolean error, TlsInfo tls) {
         report.append('\n').append(title).append('\n').append(detail).append('\n');
         TextView heading = label(title, 14, error ? RED : WHITE);
         heading.setTypeface(Typeface.DEFAULT_BOLD);
@@ -204,6 +204,15 @@ final class LabView extends LinearLayout {
         TextView info = label(detail, 12, DIM);
         info.setTextIsSelectable(true);
         rows.addView(info);
+        if (tls != null) {
+            String shortId = tls.fingerprint.isEmpty() ? "" : " · " + tls.fingerprint.substring(0, 11) + "…";
+            TextView inspect = label("证书  ›  " + tls.summary + shortId, 13, BLUE);
+            inspect.setMinHeight(dp(38));
+            inspect.setGravity(Gravity.CENTER_VERTICAL);
+            inspect.setOnClickListener(v -> InspectDialog.tls(host, tls));
+            rows.addView(inspect);
+            report.append(tls.summary).append("\n站点证书 SHA-256 ").append(tls.fingerprint).append('\n');
+        }
         View divider = new View(host);
         divider.setBackgroundColor(0xff27303b);
         rows.addView(divider, MATCH_PARENT, 1);

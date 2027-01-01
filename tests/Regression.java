@@ -48,6 +48,54 @@ public final class Regression {
                 && adapter.recordFor(null, 400).id == 6, "unassigned and eviction");
     }
 
+    private static void preview5() throws Exception {
+        Net.Record r = new Net.Record();
+        r.method = "POST";
+        r.url = "https://user:passwd@example.org/api?token=secret#unused";
+        r.requestHeaders = "Accept: application/json\nContent-Type: application/json\n"
+                + "Authorization: Bearer auth\nCookie: sid=cookie\nX-Token: private\nHost: other\nContent-Length: 3";
+        r.requestBody = "@hello 'world'";
+        String safe = CurlCommand.build(r, false);
+        check(safe.contains("https://example.org/api'") && safe.contains("Content-Type")
+                && !safe.contains("secret") && !safe.contains("auth") && !safe.contains("private")
+                && !safe.contains("cookie") && !safe.contains("hello"), "curl private fields omitted");
+        String full = CurlCommand.build(r, true);
+        check(full.contains("token=secret") && full.contains("Authorization: Bearer auth")
+                && full.contains("Cookie: sid=cookie") && !full.contains("passwd") && !full.contains("unused")
+                && !full.contains("Content-Length") && !full.contains("Host:"), "curl opt-in data");
+        check(full.contains("--data-raw '@hello '\\''world'\\'''"), "curl shell quoting");
+        r.requestNotice = "truncated";
+        check(!CurlCommand.build(r, true).contains("--data"), "omit truncated payload");
+        r.requestNotice = "";
+        r.requestHeaders = "Content-Type: multipart/form-data";
+        check(!CurlCommand.canIncludeBody(r), "omit multipart");
+        r.method = "HEAD";
+        r.requestBody = "";
+        check(CurlCommand.build(r, false).contains("--head"), "curl HEAD");
+        r.url = "blob:https://example.org/id";
+        check(!CurlCommand.supported(r), "no blob curl");
+        check(TlsInfo.validity(2, 3, 1).contains("尚未") && TlsInfo.validity(2, 3, 4).contains("过期")
+                && TlsInfo.validity(1, 86400001, 1).contains("1 天"), "expiry boundaries");
+        javax.net.ssl.SSLHandshakeException failure = new javax.net.ssl.SSLHandshakeException("handshake");
+        failure.initCause(new java.security.cert.CertificateExpiredException());
+        check(TlsInfo.failure(failure).contains("过期"), "nested expiry");
+        check(NetLab.comparison(2, 1).contains("相同") && NetLab.comparison(2, 2).contains("差异")
+                && NetLab.comparison(1, 1).contains("不足"), "compare certificates");
+        javax.net.ssl.TrustManagerFactory tm = javax.net.ssl.TrustManagerFactory.getInstance(
+                javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+        tm.init((java.security.KeyStore) null);
+        java.security.cert.X509Certificate[] roots =
+                ((javax.net.ssl.X509TrustManager) tm.getTrustManagers()[0]).getAcceptedIssuers();
+        okhttp3.Handshake h = okhttp3.Handshake.get(okhttp3.TlsVersion.TLS_1_2,
+                okhttp3.CipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                java.util.Arrays.asList(roots[0], roots[1]), java.util.Collections.emptyList());
+        TlsInfo info = TlsInfo.peer(h, "test", true);
+        check(info.details.contains("未验证身份") && info.fingerprint.length() == 95, "TLS exception and SHA-256");
+        check(new ArrayList<>(java.security.cert.CertificateFactory.getInstance("X.509")
+                .generateCertificates(new java.io.ByteArrayInputStream(info.pem.getBytes("US-ASCII"))))
+                .equals(h.peerCertificates()), "PEM chain round trip");
+    }
+
     private static void lab() throws Exception {
         check(NetLab.root("https://EXAMPLE.org:8443/demo?private=true#id").toString()
                 .equals("https://example.org:8443/"), "diagnostics preserve port, strip path and query");
@@ -576,6 +624,7 @@ public final class Regression {
         bodies();
         perfModel();
         replayTiming();
+        preview5();
         lab();
         cdp();
         System.out.println("PASS: " + passed + " checks");

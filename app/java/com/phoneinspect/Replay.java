@@ -245,6 +245,9 @@ public class Replay {
                     String ct = resp.header("Content-Type");
                     rec.status = code;
                     rec.protocol = protoName(resp.protocol());
+                    rec.handshake = resp.handshake();
+                    rec.tlsException = insecure;
+                    rec.tlsHost = current.host();
 
                     // 「探测 H2」：协议列表里必须留着 h1，所以只能在协商结果上判断。
                     // 不是 h2 就记一笔交回 WebView，等效于告诉用户这站没开 h2。

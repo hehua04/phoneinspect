@@ -2081,7 +2081,7 @@ public class MainActivity extends Activity {
                         new DialogInterface.OnClickListener() {
                             public void onClick(DialogInterface d, int which) {
                                 if (which == 0) shareExport(text);
-                                else saveExport(text);
+                                else saveExport(text, ".txt");
                             }
                         })
                 .setNegativeButton("取消", null)
@@ -2228,12 +2228,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void saveExport(String text) {
+    void saveExport(String text, String extension) {
         if (pendingExportName != null) return;
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("text/plain");
-        i.putExtra(Intent.EXTRA_TITLE, "phoneinspect-" + exportStamp() + ".txt");
+        i.setType(".pem".equals(extension) ? "application/x-pem-file" : "text/plain");
+        i.putExtra(Intent.EXTRA_TITLE, "phoneinspect-" + exportStamp() + extension);
         try {
             File pending = File.createTempFile("pending-export-", ".txt", getCacheDir());
             pendingExportName = pending.getName();

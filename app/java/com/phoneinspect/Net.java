@@ -41,6 +41,10 @@ public class Net {
         public String url = "";
         public String requestHeaders = "";
         public boolean cdp, webSocket, preflight;
+        volatile TlsInfo browserTls;
+        okhttp3.Handshake handshake;
+        boolean tlsException;
+        String tlsHost = "";
         public String requestBody = "";
         public String requestNotice = "";
         public String responseHeaders = "";

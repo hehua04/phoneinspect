@@ -445,6 +445,7 @@ final class CdpNetwork extends WebSocketListener {
             r.mime = res.optString("mimeType");
             encoding = res.optString("charset");
             r.protocol = res.optString("protocol");
+            r.browserTls = TlsInfo.browser(res.optJSONObject("securityDetails"), res.optString("securityState", "未知"));
             r.responseHeaders = headers(res.optJSONObject("headers"));
             r.reused = res.optBoolean("connectionReused");
             r.remoteAddress = res.optString("remoteIPAddress");

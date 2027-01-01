@@ -21,6 +21,7 @@ final class Detail extends Dialog {
     private final TextView[] tabs;
     private final FrameLayout content;
     private final TextView summary;
+    private final TextView tls;
     private int current;
     private boolean paused;
     private Net.Body lastBody;
@@ -77,6 +78,22 @@ final class Detail extends Dialog {
         summary.setTextSize(12);
         summary.setPadding(dp(6), dp(6), dp(6), dp(6));
         root.addView(summary, MATCH_PARENT, WRAP_CONTENT);
+        LinearLayout actions = new LinearLayout(getContext());
+        root.addView(actions, MATCH_PARENT, WRAP_CONTENT);
+        tls = title("TLS 与证书");
+        tls.setTextColor(0xff91beff);
+        tls.setOnClickListener(v -> {
+            TlsInfo info = r.browserTls != null ? r.browserTls
+                    : TlsInfo.peer(r.handshake, "GET 重放 · " + r.tlsHost, r.tlsException);
+            if (info != null) InspectDialog.tls(a, info);
+        });
+        actions.addView(tls, new LinearLayout.LayoutParams(0, dp(36), 1));
+        if (CurlCommand.supported(r)) {
+            TextView curl = title("复制为 cURL");
+            curl.setTextColor(0xff91beff);
+            curl.setOnClickListener(v -> InspectDialog.curl(a, r));
+            actions.addView(curl, new LinearLayout.LayoutParams(0, dp(36), 1));
+        }
         if (record.webSocket) summary.setOnClickListener(v -> {
             if (!paused && !lastBody.pending) return;
             paused = !paused;
@@ -140,6 +157,7 @@ final class Detail extends Dialog {
 
     private void refreshBody() {
         Net.Body body = lastBody = record.body;
+        tls.setVisibility(record.browserTls != null || record.handshake != null ? View.VISIBLE : View.GONE);
         String status = statusOf(record);
         if (record.webSocket) status = "WS  " + status + "  " + record.note + (body.pending ? " · 点此暂停" : "");
         else if (record.cdp && record.status < 0 && body.pending) status = "等待响应头";

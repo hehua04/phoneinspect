@@ -55,7 +55,15 @@ PhoneInspect 把拦截搬到 WebView 的原生层，用 OkHttp（`libs/okhttp-3.
 
 - 在网络面板搜索「预检」查看 CORS Preflight。预检请求仍尝试读取正文，WebView 找不到正文时显示专门提示。普通 OPTIONS 请求保留原有行为。
 
-### 网络诊断（preview4）
+### TLS 与证书、复制为 cURL（preview5）
+
+- 在 HTTPS 请求详情点「TLS 与证书」。CDP 有安全信息时显示 WebView 实测的协议、加密套件、签发者、有效期和备用名称。缓存或内核未提供证书信息时可能没有入口。
+- 「拦截 GET」展示最近一跳重放连接的证书信息，使用证书例外时会提示。诊断面板可点每组的证书行查看 OkHttp 返回的证书链、签名算法、公钥类型、SHA-256 指纹，支持复制信息和导出 PEM。主动测试另建连接，结果可能与 WebView 不同。
+- 完整诊断按逐 IP 测试取得的站点证书指纹比较，至少需要两个有效样本。报告包含指纹。指纹差异可能来自 CDN 配置或证书轮换。
+- 在 HTTP(S) 请求详情点「复制为 cURL」，预览适用于 Bash / sh 的命令。默认去掉查询参数和正文，请求头只保留 Accept 和 Content-Type。勾选后会包含查询参数、可用请求头（可能含 Cookie、Authorization）和已采集的完整文本请求体。路径本身也可能敏感。复制前请核对。
+- 命令根据原始请求记录生成，省略 URL 中的账号密码、片段和部分传输相关头。截断的正文和 multipart 不拼入命令。工具不会执行命令，手动执行可能重复提交操作。
+
+### 网络诊断（preview4 起）
 
 从「诊断」输入域名，或在 HTTP(S) 请求详情点「诊断」带入站点及计时快照。点快速或完整诊断才会主动请求。诊断只 GET 根路径，保留协议和端口，去掉路径参数和片段，不带网页凭据、不跟随跳转。检测到系统代理时跳过直连。
 
@@ -295,6 +303,9 @@ app/
     Net.java                    数据模型与内存存储
     PanelAdapter.java           请求列表 / 日志列表
     Detail.java                 全屏请求详情
+    TlsInfo.java                WebView 安全摘要、证书链与 PEM
+    CurlCommand.java            cURL 命令生成
+    InspectDialog.java          证书详情与命令预览
     NetLab.java                 网络诊断与逐地址计时
     LabView.java                诊断面板与独立报告
     CodeReader.java             阅读器与搜索、选择、工具栏
