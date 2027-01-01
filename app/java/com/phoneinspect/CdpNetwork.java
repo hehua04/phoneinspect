@@ -26,6 +26,7 @@ final class CdpNetwork extends WebSocketListener {
     interface Listener {
         void ready();
         void failed(String reason);
+        void busy();
     }
 
     private static final String HOST = "http://127.0.0.1";
@@ -35,7 +36,30 @@ final class CdpNetwork extends WebSocketListener {
     private static final int TOTAL_BUFFER = 24 * 1024 * 1024;
     private static final int MAX_TEXT_BYTES = 2 * 1024 * 1024;
     private static final int POST_LIMIT = 64 * 1024;
-    private static final int MAX_PENDING = 200;
+    private static final int MAX_PENDING = 400;
+    private boolean overflowReported;
+
+    // Drop observations under pressure, never detach the session or change browser requests.
+    private boolean makeRoom(boolean main) {
+        if (running.size() + bodies.size() < MAX_PENDING) return true;
+        if (!overflowReported) {
+            overflowReported = true;
+            store.main.post(() -> listener.busy());
+        }
+        if (!main) return false;
+        for (Iterator<Flight> it = running.values().iterator(); it.hasNext();) {
+            Flight old = it.next();
+            if (old.r.mainFrame || old.events != null) continue;
+            it.remove();
+            streams.remove(old.streamId);
+            if (old.r.body.pending) {
+                old.body = new Net.Body("", "待采集请求已满，停止采集此响应", false);
+                old.publish();
+            }
+            return true;
+        }
+        return false;
+    }
     private static final int FRAME = 1, ENABLE = 2;
     private final Net.Store store;
     private final Object session = new Object();
@@ -103,9 +127,58 @@ final class CdpNetwork extends WebSocketListener {
         });
     }
 
+    // WebView can omit loadingFailed for requests abandoned on a document swap.
+    // Give in-flight CDP messages time to arrive. Never cancel the browser's request.
+    private int committedPage;
+    private final Runnable retireOld = this::retireOldFlights;
+
+    synchronized void committed(int page) {
+        if (stopped || page <= committedPage) return;
+        committedPage = page;
+        store.main.removeCallbacks(retireOld);
+        store.main.postDelayed(retireOld, 5000);
+    }
+
+    private synchronized void retireOldFlights() {
+        if (stopped) return;
+        retire(running.values().iterator());
+        retire(bodies.values().iterator());
+    }
+
+    private void retire(Iterator<Flight> flights) {
+        while (flights.hasNext()) {
+            Flight f = flights.next();
+            if (f.r.navId >= committedPage) continue;
+            flights.remove();
+            streams.remove(f.streamId);
+            if (f.events != null) f.endEvents("页面已切换，采集结束");
+            else if (f.r.body.pending) {
+                f.r.note = "页面已切换，未收到完整响应";
+                f.r.size = f.bytes;
+                f.body = new Net.Body("", f.r.note, false);
+                f.publish();
+            }
+        }
+    }
+
+    synchronized void discardHistory() {
+        for (Flight f : running.values()) if (f.scheduled) store.main.removeCallbacks(f.flush);
+        for (Channel c : channels.values()) {
+            c.closed = true;
+            store.main.removeCallbacks(c);
+        }
+        running.clear();
+        bodies.clear();
+        streams.clear();
+        channels.clear();
+        overflowReported = false;
+        store.clearRecords();
+    }
+
     synchronized void stop() {
         if (stopped) return;
         stopped = true;
+        store.main.removeCallbacks(retireOld);
         cookieReply = null;
         store.main.removeCallbacks(timeout);
         if (socket != null) socket.cancel();
@@ -176,7 +249,8 @@ final class CdpNetwork extends WebSocketListener {
                             if (!f.nativeEvents && streamUnsupported) f.events.warning = "内核不支持流式读取";
                         }
                         f.pending();
-                        if (!f.nativeEvents && !streamUnsupported && f.streamId == 0 && Replay.isText(f.r.mime)
+                        if ((f.r.sse || f.r.mainFrame || running.size() + bodies.size() <= 64)
+                                && !f.nativeEvents && !streamUnsupported && f.streamId == 0 && Replay.isText(f.r.mime)
                                 && !"HEAD".equals(f.r.method) && f.r.status != 204 && f.r.status != 304
                                 && (f.r.sse || f.r.mainFrame || f.r.url.startsWith("blob:")
                                     || "XHR".equals(type) || "Fetch".equals(type))) {
@@ -379,6 +453,7 @@ final class CdpNetwork extends WebSocketListener {
         String url = req.optString("url");
         Flight prior = running.remove(id);
         JSONObject redirect = p.optJSONObject("redirectResponse");
+        if (prior == null && redirect != null) return; // Cleared or skipped redirect chain.
         if (prior != null) streams.remove(prior.streamId);
         if (prior != null && redirect != null) {
             prior.response(redirect);
@@ -396,9 +471,7 @@ final class CdpNetwork extends WebSocketListener {
             pages.put(loader, page);
         }
         if (page == null) page = store.navigation.current();
-        if (running.size() + bodies.size() >= MAX_PENDING) {
-            fail("同时待处理的请求过多"); return;
-        }
+        if (!makeRoom(main)) return;
         Flight f = new Flight();
         running.put(id, f);
         f.start = p.optDouble("timestamp", 0);
@@ -453,6 +526,12 @@ final class CdpNetwork extends WebSocketListener {
             if (!r.preflight && !Replay.isText(r.mime) && !r.url.startsWith("blob:")) f.body = new Net.Body("", "非文本响应，未读取正文 · " + r.mime, false);
             else if (r.size > MAX_TEXT_BYTES) f.body = new Net.Body("", "响应超过 2 MiB，跳过完整读取", false);
             else {
+                Net.Body complete = f.prefix == null || r.mainFrame ? null : f.prefix.complete(r.size, f.encoding);
+                if (complete != null) {
+                    f.body = complete;
+                    f.publish();
+                    return;
+                }
                 f.body = Net.Body.missing(r, "");
                 bodies.put(++nextId, f);
                 send(nextId, "Network.getResponseBody", new JSONObject().put("requestId", id));

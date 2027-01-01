@@ -30,7 +30,7 @@ final class Detail extends Dialog {
         public void run() {
             if (!isShowing()) return;
             if (!paused && lastBody != record.body) refreshBody();
-            if (lastBody.pending) content.postDelayed(this, 500);
+            if (!paused && lastBody.pending) content.postDelayed(this, 500);
         }
     };
 
@@ -94,12 +94,6 @@ final class Detail extends Dialog {
             curl.setOnClickListener(v -> InspectDialog.curl(a, r));
             actions.addView(curl, new LinearLayout.LayoutParams(0, dp(36), 1));
         }
-        if (record.webSocket || record.sse) summary.setOnClickListener(v -> {
-            if (!paused && !lastBody.pending) return;
-            paused = !paused;
-            if (paused) summary.setText("已暂停显示 · 点此继续");
-            else refreshBody();
-        });
         LinearLayout bar = new LinearLayout(getContext());
         root.addView(bar, MATCH_PARENT, dp(44));
         String[] labels = r.cdp && (!r.requestBody.isEmpty() || !r.requestNotice.isEmpty())
@@ -117,6 +111,15 @@ final class Detail extends Dialog {
         content = new FrameLayout(getContext());
         root.addView(content, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
         refreshBody();
+        if (record.webSocket || record.sse) summary.setOnClickListener(v -> {
+            if (!paused) pauseLive();
+            else {
+                paused = false;
+                if (pages[3] != null) pages[3].closeSearch();
+                refreshBody();
+                if (lastBody.pending) content.postDelayed(monitor, 500);
+            }
+        });
         select(r.webSocket || r.sse ? 3 : 0);
     }
 
@@ -131,14 +134,25 @@ final class Detail extends Dialog {
         return v;
     }
 
+    private void pauseLive() {
+        if (paused || !lastBody.pending) return;
+        paused = true;
+        content.removeCallbacks(monitor);
+        summary.setText("已暂停显示 · 点此继续");
+    }
+
     private void select(int index) {
         if (current != index && pages[current] != null) pages[current].closeSearch();
         current = index;
         if (pages[index] == null) {
             CodeReader page = pages[index] = new CodeReader(getContext());
             content.addView(page, MATCH_PARENT, MATCH_PARENT);
-            if (index == 0) pages[0].show(overview(record), CodeDocument.HEADERS, "", true);
-            else if (index == 3) showBody(lastBody);
+            if (index == 0) {
+                if (!record.webSocket && !record.sse) page.show(overview(record), CodeDocument.HEADERS, "", true);
+            }
+            else if (index == 3) {
+                if ((record.webSocket || record.sse) && lastBody.pending) page.followMessages(this::pauseLive);
+            }
             else if (index == 4) {
                 String text = record.requestBody;
                 page.show(text, CodeDocument.language("", text), record.requestNotice, record.requestNotice.isEmpty());
@@ -148,6 +162,9 @@ final class Detail extends Dialog {
                 page.showHeaders(text);
             }
         }
+        if (index == 3) showBody(lastBody);
+        if (index == 0 && (record.webSocket || record.sse))
+            pages[0].show(overview(record), CodeDocument.HEADERS, "", true);
         for (int i = 0; i < tabs.length; i++) {
             tabs[i].setTextColor(i == index ? 0xFF98C6FF : 0xFF99A6B9);
             tabs[i].setBackgroundColor(i == index ? 0xFF20324A : 0xFF191F28);
@@ -167,12 +184,12 @@ final class Detail extends Dialog {
                     + record.cost + " ms   " + record.size + " B";
         }
         summary.setText("#" + record.navId + "   " + status);
-        if (pages[0] != null) pages[0].show(overview(record), CodeDocument.HEADERS, "", true);
+        if (pages[0] != null && (current == 0 || !(record.webSocket || record.sse))) pages[0].show(overview(record), CodeDocument.HEADERS, "", true);
         if (pages[1] != null && !record.requestHeaders.equals(lastRequest)) pages[1].showHeaders(record.requestHeaders);
         if (pages[2] != null && !record.responseHeaders.equals(lastResponse)) pages[2].showHeaders(record.responseHeaders);
         lastRequest = record.requestHeaders;
         lastResponse = record.responseHeaders;
-        if (pages[3] != null) showBody(body);
+        if (current == 3 && pages[3] != null) showBody(body);
     }
 
     private void showBody(Net.Body body) {

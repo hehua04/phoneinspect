@@ -194,6 +194,7 @@ public class Replay {
         if (current == null) return null;
 
         Net.Record rec = new Net.Record();
+        rec.captureEpoch = store.generation();
         rec.method = "GET";
         rec.url = url;
         rec.mainFrame = mainFrame;

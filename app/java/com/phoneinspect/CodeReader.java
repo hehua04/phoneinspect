@@ -45,6 +45,17 @@ final class CodeReader extends LinearLayout {
     private final Runnable findLater = () -> search();
 
     private final boolean sensitive;
+    private Runnable pauseLive;
+
+    void followMessages(Runnable pause) {
+        pauseLive = pause;
+        list.setOnScrollListener(new AbsListView.OnScrollListener() {
+            public void onScrollStateChanged(AbsListView v, int state) {
+                if (state == SCROLL_STATE_TOUCH_SCROLL) pause.run();
+            }
+            public void onScroll(AbsListView v, int first, int count, int total) {}
+        });
+    }
 
     CodeReader(Context c) { this(c, false); }
 
@@ -170,10 +181,12 @@ final class CodeReader extends LinearLayout {
         folded.clear();
         range = -1;
         visible = null;
-        doc = null;
         resetHits();
-        rows.notifyDataSetChanged();
-        message(input.isEmpty() ? notice : "正在准备文本…");
+        if (pauseLive == null || input.isEmpty() || doc == null) {
+            doc = null;
+            rows.notifyDataSetChanged();
+            message(input.isEmpty() ? notice : "正在准备文本…");
+        }
         if (input.isEmpty()) return;
         WORK.execute(() -> {
             if (id != revision) return;
@@ -185,6 +198,7 @@ final class CodeReader extends LinearLayout {
                     : new CodeDocument(json.text, lang, json.foldEnd, true);
             post(() -> {
                 if (id != revision) return;
+                styledRows.evictAll();
                 doc = model;
                 if (formatted && !headers && json == null) {
                     pretty = false;
@@ -193,7 +207,7 @@ final class CodeReader extends LinearLayout {
                 }
                 message(notice);
                 rows.notifyDataSetChanged();
-                list.setSelection(0);
+                list.setSelection(pauseLive == null ? 0 : Math.max(0, rows.getCount() - 1));
                 if (findBar.getVisibility() == VISIBLE) schedule();
             });
             if (id != revision || !model.prepareSyntax()) return;
@@ -220,6 +234,7 @@ final class CodeReader extends LinearLayout {
     }
 
     private void openSearch() {
+        if (pauseLive != null) pauseLive.run();
         if (original == null || original.isEmpty()) return;
         if (!folded.isEmpty()) {
             styledRows.evictAll();

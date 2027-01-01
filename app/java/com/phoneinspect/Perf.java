@@ -538,7 +538,8 @@ public final class Perf {
         if (m.nativeLoadMs >= 0) {
             sb.append(ms(m.nativeLoadMs)).append("（onPageStarted → onPageFinished）");
         } else {
-            sb.append("加载中…");
+            if (m.js && m.loadMs > 0) sb.append(ms(m.loadMs)).append("（页面 load）");
+            else sb.append("加载中…");
         }
         int n = recs == null ? 0 : recs.size();
         sb.append(" · 记录 ").append(n).append(" 条\n");

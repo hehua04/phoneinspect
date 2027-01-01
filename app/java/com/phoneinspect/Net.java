@@ -38,6 +38,7 @@ public class Net {
 
         /** 稳定 id，由 Store 分配；列表点击靠它反查，不受头插影响 */
         public long id = 0;
+        int captureEpoch = -1;
         public int kind = KIND_INTERCEPTED;
         /** 属于第几次页面导航，用来在列表里分段 */
         public int navId = 0;
@@ -173,6 +174,9 @@ public class Net {
 
         // A late CDP reply must not repopulate a cleared network panel.
         private volatile int generation;
+        private volatile long netRevision, logRevision;
+        long netRevision() { return netRevision; }
+        long logRevision() { return logRevision; }
         int generation() { return generation; }
 
         void addObserved(Record r, int epoch) {
@@ -183,6 +187,7 @@ public class Net {
                     navigation.setSource(r.navId, r.body.text);
                 if (r.id == 0) addRecord(r);
                 else {
+                    netRevision++;
                     trimBodies();
                     touch();
                 }
@@ -191,6 +196,8 @@ public class Net {
 
         public void addRecord(final Record r) {
             synchronized (records) {
+                if (r.captureEpoch >= 0 && r.captureEpoch != generation) return;
+                netRevision++;
                 if (r.id == 0) r.id = ++recordSeq;
                 records.add(0, r);
                 while (records.size() > 400) records.remove(records.size() - 1);
@@ -243,7 +250,9 @@ public class Net {
 
         void finishStream(Record r, Body body) {
             synchronized (records) {
+                if (r.captureEpoch >= 0 && r.captureEpoch != generation) return;
                 r.body = body;
+                netRevision++;
                 trimBodies();
             }
             touch();
@@ -259,6 +268,7 @@ public class Net {
                 l.msg = l.msg.substring(0, end) + suffix;
             }
             synchronized (logs) {
+                logRevision++;
                 if (l.id == 0) l.id = ++logSeq;
                 logs.add(0, l);
                 while (logs.size() > 500) logs.remove(logs.size() - 1);
@@ -267,14 +277,19 @@ public class Net {
         }
 
         public void clearRecords() {
-            synchronized (records) { generation++; records.clear(); }
+            synchronized (records) { generation++; netRevision++; records.clear(); }
         }
 
         /** 只通知界面重画，不新增记录（流式响应读完后补大小用） */
+        private final java.util.concurrent.atomic.AtomicBoolean queued = new java.util.concurrent.atomic.AtomicBoolean();
+        private final Runnable dispatch = () -> {
+            queued.set(false);
+            if (listener != null) listener.run();
+        };
+
         public void touch() {
-            main.post(() -> {
-                if (listener != null) listener.run();
-            });
+            // Throttle before crossing threads. A burst gets one callback even while the UI is busy.
+            if (queued.compareAndSet(false, true)) main.postDelayed(dispatch, 200);
         }
 
         /** 用户点了「继续访问」的 host:port，只在本次进程内有效 */
@@ -288,7 +303,7 @@ public class Net {
         }
 
         public void clearLogs() {
-            synchronized (logs) { logs.clear(); }
+            synchronized (logs) { logRevision++; logs.clear(); }
         }
 
         public int recordCount() {

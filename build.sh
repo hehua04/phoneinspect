@@ -47,8 +47,8 @@ VC="$(grep -E '^versionCode=' "$VFILE" | head -1 | cut -d= -f2 | tr -d ' \r')"
 VN="$(grep -E '^versionName=' "$VFILE" | head -1 | cut -d= -f2 | tr -d ' \r')"
 if [ -z "$VC" ] || [ -z "$VN" ]; then echo "!! version.properties 格式不对"; exit 1; fi
 if [ "$BUILD_MODE" = preview ]; then
-  VN="2.0.0-preview7"
-  VC=35
+  VN="2.0.0-rc1"
+  VC=36
 fi
 echo "    版本：$VN ($VC)"
 

@@ -276,7 +276,7 @@ public class MainActivity extends Activity {
     private LinearLayout panel;
 
     private TextView tabNet, tabLog, tabElem, tabSrc, tabInfo, tabPerf;
-    private TextView btnClear, btnExport, btnPick;
+    private TextView btnPick;
     private TextView elemText, chipRaw, chipDom, infoBody, expand;
     private CodeReader rawReader, domReader;
     private boolean expanded;
@@ -298,7 +298,8 @@ public class MainActivity extends Activity {
     private TextView[] modeChip;
     private TextView[] protoChip;
 
-    private final Runnable refreshListener = this::scheduleRefresh;
+    private final Runnable refreshListener = this::refreshCounts;
+    private long lastNetRevision = -1, lastLogRevision = -1;
     private static boolean crashHandlerInstalled;
 
     private final Net.Store store = Net.Store.get();
@@ -357,7 +358,6 @@ public class MainActivity extends Activity {
         panel.setClickable(true);
         setupImeWatcher(stage);
 
-        store.attach(refreshListener);
 
         CookieManager.getInstance().setAcceptCookie(true);
         setMode(Net.MODE_INTERCEPT, false);
@@ -471,25 +471,6 @@ public class MainActivity extends Activity {
     private int panelHeight() {
         return (int) (getResources().getDisplayMetrics().heightPixels * 0.40f);
     }
-
-    /**
-     * 节流而不是防抖：原来的 removeCallbacks + postDelayed 会被连续流量无限推后，
-     * 页面一直在发请求时列表反而不刷新，看起来像卡死。现在最多 200ms 刷一次。
-     */
-    private void scheduleRefresh() {
-        if (refreshPending) return;
-        refreshPending = true;
-        store.main.postDelayed(refreshTask, 200);
-    }
-
-    private boolean refreshPending = false;
-
-    private final Runnable refreshTask = new Runnable() {
-        public void run() {
-            refreshPending = false;
-            refreshCounts();
-        }
-    };
 
     private View buildBar() {
         LinearLayout bar = new LinearLayout(this);
@@ -663,8 +644,7 @@ public class MainActivity extends Activity {
         c.setText(label);
         c.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         c.setGravity(Gravity.CENTER);
-        // 6 个胶囊 + 面板要在一行里放得下，左右各 8dp 是实测不截断的临界值
-        c.setPadding(dp(8), dp(5), dp(8), dp(5));
+        c.setPadding(dp(6), dp(6), dp(6), dp(6));
         c.setClickable(true);
         return c;
     }
@@ -673,7 +653,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        p.rightMargin = dp(5);
+        p.rightMargin = dp(4);
         return p;
     }
 
@@ -693,6 +673,7 @@ public class MainActivity extends Activity {
 
         HorizontalScrollView hs = new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);
+        hs.setFillViewport(true);
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
         tabs.setGravity(Gravity.CENTER_VERTICAL);
@@ -705,37 +686,18 @@ public class MainActivity extends Activity {
         tabLab = tabBtn(TAB_LAB);
         tabStorage = tabBtn(TAB_STORAGE);
         tabInfo = tabBtn(PanelAdapter.TAB_INFO);
-        tabs.addView(tabNet);
-        tabs.addView(tabLog);
-        tabs.addView(tabElem);
-        tabs.addView(tabSrc);
-        tabs.addView(tabPerf);
-        tabs.addView(tabLab);
-        tabs.addView(tabStorage);
-        tabs.addView(tabInfo);
+        for (TextView button : new TextView[]{tabNet, tabLog, tabElem, tabSrc, tabPerf, tabLab, tabStorage, tabInfo})
+            tabs.addView(button, new LinearLayout.LayoutParams(-2, -1, 1f));
         hs.addView(tabs);
         head.addView(hs, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.MATCH_PARENT, 1f));
 
-        btnClear = smallBtn("清空", new Runnable() {
-            public void run() {
-                store.clearRecords();
-                store.clearLogs();
-                store.perf.clear();
-                refreshCounts();
-                Toast.makeText(MainActivity.this, "已清空", Toast.LENGTH_SHORT).show();
-            }
-        });
-        btnExport = smallBtn("导出", new Runnable() {
-            public void run() { exportAll(); }
-        });
-        head.addView(btnClear);
-        head.addView(btnExport);
         expand = smallBtn("全屏", () -> setExpanded(!expanded));
         expand.setTextColor(0xFF87BCFF);
-        head.addView(expand);
+        expand.setGravity(Gravity.CENTER);
+        head.addView(expand, new LinearLayout.LayoutParams(-2, -1));
 
-        p.addView(head, lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)));
+        p.addView(head, lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)));
 
         FrameLayout content = new FrameLayout(this);
         p.addView(content, new LinearLayout.LayoutParams(
@@ -769,7 +731,7 @@ public class MainActivity extends Activity {
         netView = new LinearLayout(this);
         netView.setOrientation(LinearLayout.VERTICAL);
         netView.setBackgroundColor(C_BG);
-        netView.addView(buildFilterBar(false), lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(34)));
+        netView.addView(buildFilterBar(false), lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)));
         netView.addView(netList, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         content.addView(netView, full());
@@ -781,7 +743,7 @@ public class MainActivity extends Activity {
         logAdapter = new PanelAdapter(this);
         logAdapter.setTab(PanelAdapter.TAB_LOG);
         logList.setAdapter(logAdapter);
-        logView.addView(buildFilterBar(true), lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(34)));
+        logView.addView(buildFilterBar(true), lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)));
         logView.addView(logList, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         logView.addView(buildEvalRow(), lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)));
@@ -841,19 +803,20 @@ public class MainActivity extends Activity {
         q.setSingleLine(true);
         q.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         q.setTextColor(C_TEXT);
-        q.setHintTextColor(0xFF5A6270);
-        q.setHint(forLog ? "过滤日志内容" : "过滤 URL / 方法 / 说明");
+        q.setHintTextColor(0xFF99A6B9);
+        q.setHint(forLog ? "筛选日志" : "筛选 URL / 类型");
         q.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         q.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         q.setBackground(round(0xFF12141A, 8));
         q.setPadding(dp(8), 0, dp(8), 0);
-        bar.addView(q, new LinearLayout.LayoutParams(0, dp(26), 1f));
+        bar.addView(q, new LinearLayout.LayoutParams(0, dp(30), 1f));
 
         // 有内容时才出现，和地址栏的 ✕ 一个套路；不然清关键字得长按全选再删
         final TextView clear = new TextView(this);
         clear.setText("✕");
         clear.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        clear.setTextColor(0xFF7A828E);
+        clear.setTextColor(0xFFACB8C9);
+        clear.setGravity(Gravity.CENTER);
         clear.setPadding(dp(7), 0, dp(7), 0);
         clear.setVisibility(View.GONE);
         clear.setOnClickListener(new View.OnClickListener() {
@@ -870,10 +833,10 @@ public class MainActivity extends Activity {
             final int idx = i;
             chips[i] = chip(names[i]);
             chips[i].setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            chips[i].setPadding(dp(9), dp(3), dp(9), dp(3));
+            chips[i].setPadding(dp(6), dp(3), dp(6), dp(3));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(26));
-            lp.leftMargin = dp(6);
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(30));
+            lp.leftMargin = dp(4);
             bar.addView(chips[i], lp);
             chips[i].setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) {
@@ -886,6 +849,19 @@ public class MainActivity extends Activity {
         }
         for (int i = 0; i < chips.length; i++) paintFilterChip(chips[i], i == 0);
 
+        TextView clearHistory = smallBtn("清空", () -> {
+            if (cdp != null) cdp.discardHistory(); else store.clearRecords();
+            store.clearLogs();
+            store.perf.clear();
+            refreshCounts();
+            Toast.makeText(this, "已清空网络、控制台和性能记录", Toast.LENGTH_SHORT).show();
+        });
+        TextView export = smallBtn("导出", this::exportAll);
+        for (TextView action : new TextView[]{clearHistory, export}) {
+            action.setGravity(Gravity.CENTER);
+            action.setTextColor(0xffb3c3d8);
+            bar.addView(action, new LinearLayout.LayoutParams(-2, -1));
+        }
         q.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
             public void onTextChanged(CharSequence s, int a, int b, int c) { }
@@ -1047,6 +1023,11 @@ public class MainActivity extends Activity {
 
         bar.addView(smallBtn("刷新", new Runnable() {
             public void run() {
+                Navigation.Page page = store.navigation.current();
+                if (pageStartId > 0 && pageStartId == page.id && store.perf.get(page.id) == null) {
+                    long elapsed = (System.nanoTime() - pageStartNano) / 1000000L;
+                    store.perf.begin(page.id, page.url, System.currentTimeMillis() - elapsed);
+                }
                 collectPerf(pageStartId);
                 renderPerf();
             }
@@ -1298,6 +1279,11 @@ public class MainActivity extends Activity {
             inject();
         }
 
+        @Override public void onPageCommitVisible(WebView v, String u) {
+            if (cdpReady && cdp != null && u != null && u.equals(v.getUrl())
+                    && pageStartId == store.navigation.current().id) cdp.committed(pageStartId);
+        }
+
         public void onPageFinished(WebView v, String u) {
             if (tab == TAB_STORAGE && u != null && u.equals(v.getUrl())) storage.refresh();
             setUrlText(u);
@@ -1332,6 +1318,7 @@ public class MainActivity extends Activity {
     }
 
     private WebResourceResponse handle(WebResourceRequest r) {
+        final int epoch = store.generation();
         // 这个方法是 WebView 在后台线程回调的，任何未捕获异常都会直接杀掉进程，
         // 所以整段兜底：出问题就记一条然后交回 WebView，绝不让 App 闪退。
         try {
@@ -1359,6 +1346,7 @@ public class MainActivity extends Activity {
 
             if (activeMode == Net.MODE_RECORD || !"GET".equalsIgnoreCase(method)) {
                 Net.Record rec = new Net.Record();
+                rec.captureEpoch = epoch;
                 rec.kind = Net.Record.KIND_SKIPPED_BEFORE;
                 rec.navId = nav;
                 rec.pageUrl = page;
@@ -1377,6 +1365,7 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             try {
                 Net.Record rec = new Net.Record();
+                rec.captureEpoch = epoch;
                 rec.kind = Net.Record.KIND_FAILED;
                 Navigation.Page page = store.navigation.current();
                 rec.navId = page.id;
@@ -1540,7 +1529,9 @@ public class MainActivity extends Activity {
         Navigation.Page cur = store.navigation.current();
         Perf.Metrics m = cur.id > 0 ? store.perf.get(cur.id) : null;
         if (m == null) {
-            perfReport = "还没有性能数据。\n\n"
+            perfReport = pageStartId > 0 && pageStartId == cur.id
+                    ? "性能记录已清空。点「刷新」可从当前页面重新读取性能指标，无需重新加载。"
+                    : "还没有性能数据。\n\n"
                     + "在地址栏加载一个网页，加载完成后这里会显示：\n"
                     + "· 页面里程碑：TTFB / DOMContentLoaded / load / FCP / LCP / CLS\n"
                     + "· 长任务与交互延迟 INP（交互后点刷新）\n"
@@ -1609,6 +1600,11 @@ public class MainActivity extends Activity {
                 Runnable action = pendingNavigation;
                 pendingNavigation = null;
                 if (action != null) action.run();
+            }
+
+            @Override public void busy() {
+                if (cdpSession == session)
+                    Toast.makeText(MainActivity.this, "CDP 待采集请求已满，部分请求可能缺失", Toast.LENGTH_LONG).show();
             }
 
             @Override public void failed(String reason) {
@@ -1695,6 +1691,11 @@ public class MainActivity extends Activity {
     private void setTab(int t) {
         if (tab == PanelAdapter.TAB_SRC && t != tab) activeReader().closeSearch();
         if (t != PanelAdapter.TAB_ELEM && pickOn) togglePick();
+        if (tab != t) {
+            if (tab == PanelAdapter.TAB_NET) netAdapter.releaseRows();
+            if (tab == PanelAdapter.TAB_LOG) logAdapter.releaseRows();
+            lastNetRevision = lastLogRevision = -1;
+        }
         tab = t;
 
         TextView[] tabs = {tabNet, tabLog, tabElem, tabSrc, tabPerf, tabLab, tabStorage, tabInfo};
@@ -1726,12 +1727,6 @@ public class MainActivity extends Activity {
         }
         infoView.setVisibility(t == PanelAdapter.TAB_INFO ? View.VISIBLE : View.GONE);
 
-        // 导出内容同时包含网络和控制台，所以两个 tab 都应该能导出
-        btnClear.setVisibility(t == PanelAdapter.TAB_NET || t == PanelAdapter.TAB_LOG
-                ? View.VISIBLE : View.GONE);
-        btnExport.setVisibility(t == PanelAdapter.TAB_NET || t == PanelAdapter.TAB_LOG
-                ? View.VISIBLE : View.GONE);
-
         if (t == PanelAdapter.TAB_ELEM) renderElement();
         if (t == PanelAdapter.TAB_SRC) setSrcMode(srcDom);
         if (t == PanelAdapter.TAB_INFO) infoBody.setText(infoText());
@@ -1741,20 +1736,24 @@ public class MainActivity extends Activity {
     }
 
     private void refreshCounts() {
-        if (detail != null) return; // Keep collecting in Store, restore the clicked row on dismiss.
-        if (netAdapter != null) netAdapter.notifyDataSetChanged();
-        if (logAdapter != null) logAdapter.notifyDataSetChanged();
+        if (detail != null || !panelOn || panel.getVisibility() != View.VISIBLE || isDestroyed()) return;
+        long nr = store.netRevision(), lr = store.logRevision();
+        boolean networkChanged = lastNetRevision != nr;
+        if (networkChanged && tab == PanelAdapter.TAB_NET) netAdapter.notifyDataSetChanged();
+        if (lastLogRevision != lr && tab == PanelAdapter.TAB_LOG) logAdapter.notifyDataSetChanged();
+        lastNetRevision = nr;
+        lastLogRevision = lr;
 
         // 过滤生效时显示 "12/80"，避免误以为"只有 12 条请求"
         int total = store.recordCount();
-        int vis = netAdapter == null ? total : netAdapter.visibleCount();
-        tabNet.setText(vis == total ? "网络 " + total : "网络 " + vis + "/" + total);
+        int vis = tab != PanelAdapter.TAB_NET ? total : netAdapter.visibleCount();
+        countLabel(tabNet, "网络", vis, total);
 
         int lTotal = store.logCount();
-        int lVis = logAdapter == null ? lTotal : logAdapter.visibleCount();
-        tabLog.setText(lVis == lTotal ? "控制台 " + lTotal : "控制台 " + lVis + "/" + lTotal);
+        int lVis = tab != PanelAdapter.TAB_LOG ? lTotal : logAdapter.visibleCount();
+        countLabel(tabLog, "控制台", lVis, lTotal);
 
-        if (tab == TAB_PERF) renderPerf();
+        if (networkChanged && tab == TAB_PERF) renderPerf();
     }
 
     // ---- 证书例外 ----
@@ -2400,6 +2399,14 @@ public class MainActivity extends Activity {
         }, "PhoneInspect-save").start();
     }
 
+    private static void countLabel(TextView view, String title, int shown, int total) {
+        String label = title + "\n" + (shown == total ? "" : shown + "/") + total;
+        if (android.text.TextUtils.equals(view.getText(), label)) return;
+        android.text.SpannableString text = new android.text.SpannableString(label);
+        text.setSpan(new android.text.style.RelativeSizeSpan(.82f), title.length() + 1, label.length(), 0);
+        view.setText(text);
+    }
+
     private TextView tabBtn(final int t) {
         TextView tv = new TextView(this);
         tv.setText(t == PanelAdapter.TAB_NET ? "网络 0"
@@ -2409,7 +2416,8 @@ public class MainActivity extends Activity {
                 : t == TAB_PERF ? "性能" : t == TAB_LAB ? "诊断" : t == TAB_STORAGE ? "存储" : "信息");
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(5), dp(6), dp(5), dp(6));
+        tv.setMinWidth(dp(t == PanelAdapter.TAB_NET || t == PanelAdapter.TAB_LOG ? 44 : 34));
+        tv.setPadding(dp(3), 0, dp(3), 0);
         tv.setClickable(true);
         tv.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { setTab(t); }
@@ -2545,6 +2553,7 @@ public class MainActivity extends Activity {
         panelSpace.setVisibility(show ? View.VISIBLE : View.GONE);
         boolean changed = (panel.getVisibility() == View.VISIBLE) != show;
         panel.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (changed && show) refreshCounts();
         if (changed && tab == TAB_STORAGE) {
             if (show) storage.refresh(); else storage.reset();
         }
@@ -2572,6 +2581,17 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override protected void onStart() {
+        super.onStart();
+        store.attach(refreshListener);
+        refreshCounts();
+    }
+
+    @Override protected void onStop() {
+        store.detach(refreshListener);
+        super.onStop();
+    }
+
     protected void onDestroy() {
         if (storage != null) storage.reset();
         if (lab != null) lab.destroy();
@@ -2581,7 +2601,6 @@ public class MainActivity extends Activity {
         if (detail != null) detail.dismiss();
         if (rawReader != null) rawReader.clear();
         if (domReader != null) domReader.clear();
-        store.main.removeCallbacks(refreshTask);
         store.main.removeCallbacks(perfCollectTask);
         try {
             if (web != null) {

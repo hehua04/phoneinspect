@@ -58,7 +58,7 @@ public class PanelAdapter extends BaseAdapter {
     }
 
     public void setFilter(String q, int kind) {
-        String t = q == null ? "" : q.trim().toLowerCase();
+        String t = q == null ? "" : q.trim();
         if (t.equals(filterText) && kind == filterNet) return;
         filterText = t;
         filterNet = kind;
@@ -66,7 +66,7 @@ public class PanelAdapter extends BaseAdapter {
     }
 
     public void setLogFilter(String q, int level) {
-        String t = q == null ? "" : q.trim().toLowerCase();
+        String t = q == null ? "" : q.trim();
         if (t.equals(filterText) && level == filterLog) return;
         filterText = t;
         filterLog = level;
@@ -88,7 +88,7 @@ public class PanelAdapter extends BaseAdapter {
         if (filterNet == FILTER_MAIN && !r.mainFrame) return false;
         if (filterText.length() == 0) return true;
         return has(r.url) || has(r.finalUrl) || has(r.method) || has(r.note) || (r.preflight && has("预检 Preflight"))
-                || (has("CORS") && !r.webSocket && Cors.visible(r));
+                || ("CORS".equalsIgnoreCase(filterText) && !r.webSocket && Cors.visible(r));
     }
 
     private boolean isFail(Net.Record r) {
@@ -99,12 +99,15 @@ public class PanelAdapter extends BaseAdapter {
         if (filterLog == FILTER_FAIL
                 && !("warn".equals(l.level) || "error".equals(l.level))) return false;
         if (filterLog == FILTER_MAIN && !"error".equals(l.level)) return false;
-        return filterText.length() == 0 || (l.msg != null
-                && l.msg.toLowerCase().contains(filterText));
+        return filterText.length() == 0 || has(l.msg);
     }
 
     private boolean has(String s) {
-        return s != null && s.toLowerCase().contains(filterText);
+        if (s == null || filterText.length() > s.length()) return false;
+        int end = s.length() - filterText.length();
+        for (int i = 0; i <= end; i++)
+            if (s.regionMatches(true, i, filterText, 0, filterText.length())) return true;
+        return false;
     }
 
     /** 取快照：把「记录列表」翻译成「行列表」，中间插入导航分隔行 */
@@ -165,6 +168,12 @@ public class PanelAdapter extends BaseAdapter {
     /** 统一入口：先重新取快照再通知，避免出现「行数和数据不同步」的那一帧 */
     public void notifyDataSetChanged() {
         reload();
+        super.notifyDataSetChanged();
+    }
+
+    void releaseRows() {
+        netRows.clear();
+        logRows.clear();
         super.notifyDataSetChanged();
     }
 
@@ -286,7 +295,7 @@ public class PanelAdapter extends BaseAdapter {
         if (kind == Row.HEADER) {
             h.text = new TextView(ctx);
             h.text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-            h.text.setTextColor(0xFF7C8593);
+            h.text.setTextColor(0xFFA2AFC1);
             h.text.setBackgroundColor(0xFF1B1F26);
             h.text.setPadding(dp(12), dp(5), dp(12), dp(5));
             h.text.setSingleLine(true);
@@ -304,6 +313,8 @@ public class PanelAdapter extends BaseAdapter {
             top.setGravity(Gravity.CENTER_VERTICAL);
 
             h.method = text(10f, 0xFF8B929E, true);
+            h.method.setSingleLine();
+            h.method.setEllipsize(TextUtils.TruncateAt.END);
             h.method.setWidth(dp(46));
             top.addView(h.method);
 
@@ -319,7 +330,7 @@ public class PanelAdapter extends BaseAdapter {
 
             row.addView(top);
 
-            h.sub = text(10.5f, 0xFF6E7681, false);
+            h.sub = text(10.5f, 0xFF97A5B9, false);
             h.sub.setSingleLine(true);
             h.sub.setEllipsize(TextUtils.TruncateAt.END);
             row.addView(h.sub);

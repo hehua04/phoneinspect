@@ -40,6 +40,10 @@ public final class Regression {
             check(adapter.getCount() == 3 && adapter.visibleCount() == 2, "filtered groups");
         }
         adapter.setTab(PanelAdapter.TAB_NET);
+        adapter.releaseRows();
+        check(adapter.getCount() == 0, "release hidden panel");
+        adapter.notifyDataSetChanged();
+        check(adapter.visibleCount() == 2, "restore filtered rows");
         adapter.setFilter("absent", 0);
         check(adapter.visibleCount() == 0 && adapter.getCount() == 1, "hint");
         for (int i = 0; i < 401; i++) store.addRecord(new Net.Record());
@@ -215,12 +219,17 @@ public final class Regression {
         Net.Body missing = Net.Body.missing("evicted");
         check(prefix.recover(missing, "") == missing, "empty stream");
         prefix.add("5A==");
+        check(prefix.complete(1, "UTF-8") == null, "partial UTF8");
         prefix.add("uK0=");
+        check(prefix.complete(3, "utf-8").text.equals("中"), "complete streamed UTF8");
+        check(prefix.complete(4, "utf-8") == null && prefix.complete(3, "") == null
+                && prefix.complete(3, "gbk") == null, "prefer WebView on ambiguous stream");
         Net.Body backup = prefix.recover(missing, "unknown-encoding");
         check(!backup.complete && backup.text.equals("中") && backup.notice.contains("移除"), "split UTF8 stream");
         Net.Body valid = Net.Body.observed("full");
         check(prefix.recover(valid, "") == valid, "prefer original body");
         prefix.add(java.util.Base64.getEncoder().encodeToString(repeat('a', 70000).getBytes()));
+        check(prefix.complete(65534, "") == null, "sealed stream");
         check(prefix.recover(missing, "").text.length() == 65534, "stream byte limit");
         check(CdpPrefix.blob("YWJj").complete && !CdpPrefix.blob(repeat('a', 70000)).complete, "binary blob cap");
 
@@ -248,6 +257,14 @@ public final class Regression {
         store.clearRecords();
         store.addObserved(new Net.Record(), epoch);
         check(store.recordCount() == 0, "ignore late CDP reply");
+        long nr = store.netRevision(), lr = store.logRevision();
+        Net.Record late = new Net.Record();
+        late.captureEpoch = epoch;
+        store.addRecord(late);
+        store.finishStream(late, Net.Body.observed("late"));
+        check(store.recordCount() == 0 && store.netRevision() == nr, "ignore cleared GET");
+        store.addRecord(new Net.Record());
+        check(store.netRevision() > nr && store.logRevision() == lr, "independent list revisions");
         for (int i = 0; i < 75; i++) {
             Net.Record payload = new Net.Record();
             payload.requestBody = new String(new char[65536]);
@@ -621,6 +638,14 @@ public final class Regression {
         Perf.Metrics got = book.get(14);
         check(got.nativeLoadMs == 321.0 && got.js && got.ttfbMs == 50 && got.loadMs == -1
                 && got.originMs == 1400 && got.startedWall == 1400, "book merge");
+        book.clear();
+        parsed.loadMs = 102;
+        book.applyJs(14, parsed);
+        check(book.get(14) == null, "late perf callback after clear");
+        book.begin(14, "u14", 1400);
+        book.applyJs(14, parsed);
+        check(Perf.pageReport(book.get(14), new ArrayList<>()).contains("页面 load"), "page timing fallback");
+        check(book.get(14).ttfbMs == 50 && book.get(14).nativeLoadMs < 0, "fresh snapshot after clear");
     }
 
     private static void replayTiming() throws Exception {
@@ -687,6 +712,45 @@ public final class Regression {
         }
     }
 
+    // Exercise the collector at capacity without starting a socket or Android WebView.
+    @SuppressWarnings("unchecked")
+    private static void pressure() throws Exception {
+        int[] warnings = {0};
+        CdpNetwork collector = new CdpNetwork(store, new CdpNetwork.Listener() {
+            public void ready() {}
+            public void failed(String reason) { throw new AssertionError(reason); }
+            public void busy() { warnings[0]++; }
+        });
+        java.lang.reflect.Field field = CdpNetwork.class.getDeclaredField("running");
+        field.setAccessible(true);
+        java.util.Map<String,Object> running = (java.util.Map<String,Object>) field.get(collector);
+        java.lang.reflect.Constructor<?> flight = Class.forName("com.phoneinspect.CdpNetwork$Flight")
+                .getDeclaredConstructor(CdpNetwork.class);
+        flight.setAccessible(true);
+        java.lang.reflect.Method room = CdpNetwork.class.getDeclaredMethod("makeRoom", boolean.class);
+        room.setAccessible(true);
+        for (int i = 0; i < 400; i++) {
+            if (!(boolean) room.invoke(collector, false)) throw new AssertionError("premature overflow");
+            running.put("req"+i, flight.newInstance(collector));
+        }
+        check(!(boolean) room.invoke(collector, false) && !(boolean) room.invoke(collector, false)
+                && warnings[0] == 1, "overflow skips observations with one warning");
+        check((boolean) room.invoke(collector, true) && running.size() == 399
+                && !running.containsKey("req0"), "main document takes priority");
+        java.lang.reflect.Field rec = flight.getDeclaringClass().getDeclaredField("r");
+        rec.setAccessible(true);
+        Net.Record old = (Net.Record) rec.get(running.get("req1"));
+        old.navId = 1;
+        old.body = new Net.Body("", "", false, true);
+        Net.Record current = (Net.Record) rec.get(running.get("req2"));
+        current.navId = 2;
+        collector.committed(2);
+        check(running.size() == 1 && running.containsKey("req2") && !old.body.pending
+                && old.note.contains("页面已切换"), "retire abandoned requests only after commit");
+        collector.discardHistory();
+        check(running.isEmpty() && (boolean) room.invoke(collector, false), "clear releases capacity");
+    }
+
     public static void main(String[] args) throws Exception {
         crashHandler();
         groups();
@@ -702,6 +766,7 @@ public final class Regression {
         preview5();
         lab();
         cdp();
+        pressure();
         System.out.println("PASS: " + passed + " checks");
     }
 }
