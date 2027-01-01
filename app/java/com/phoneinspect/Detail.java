@@ -94,7 +94,7 @@ final class Detail extends Dialog {
             curl.setOnClickListener(v -> InspectDialog.curl(a, r));
             actions.addView(curl, new LinearLayout.LayoutParams(0, dp(36), 1));
         }
-        if (record.webSocket) summary.setOnClickListener(v -> {
+        if (record.webSocket || record.sse) summary.setOnClickListener(v -> {
             if (!paused && !lastBody.pending) return;
             paused = !paused;
             if (paused) summary.setText("已暂停显示 · 点此继续");
@@ -105,7 +105,7 @@ final class Detail extends Dialog {
         String[] labels = r.cdp && (!r.requestBody.isEmpty() || !r.requestNotice.isEmpty())
                 ? new String[]{"概览", "请求头", "响应头", "响应体", "请求体"}
                 : new String[]{"概览", "请求头", "响应头", "响应体"};
-        if (r.webSocket) labels[3] = "消息";
+        if (r.webSocket || r.sse) labels[3] = r.sse ? "事件" : "消息";
         tabs = new TextView[labels.length];
         pages = new CodeReader[labels.length];
         for (int i = 0; i < tabs.length; i++) {
@@ -117,7 +117,7 @@ final class Detail extends Dialog {
         content = new FrameLayout(getContext());
         root.addView(content, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
         refreshBody();
-        select(r.webSocket ? 3 : 0);
+        select(r.webSocket || r.sse ? 3 : 0);
     }
 
     private int dp(int n) { return PanelAdapter.dp(getContext(), n); }
@@ -159,7 +159,7 @@ final class Detail extends Dialog {
         Net.Body body = lastBody = record.body;
         tls.setVisibility(record.browserTls != null || record.handshake != null ? View.VISIBLE : View.GONE);
         String status = statusOf(record);
-        if (record.webSocket) status = "WS  " + status + "  " + record.note + (body.pending ? " · 点此暂停" : "");
+        if (record.webSocket || record.sse) status = (record.sse ? "" : "WS  ") + status + "  " + record.note + (body.pending ? " · 点此暂停" : "");
         else if (record.cdp && record.status < 0 && body.pending) status = "等待响应头";
         else if (record.kind == Net.Record.KIND_INTERCEPTED || record.kind == Net.Record.KIND_CDP) {
             boolean streaming = record.body != null && record.body.pending;
@@ -209,7 +209,7 @@ final class Detail extends Dialog {
                 + "\n── 请求头 ──\n" + nz(r.requestHeaders)
                 + (r.requestBody.isEmpty() ? "" : "\n── 请求体 ──\n" + r.requestNotice + "\n" + r.requestBody)
                 + "\n── 响应头 ──\n" + nz(r.responseHeaders)
-                + (r.webSocket ? "\n── 消息 ──\n" : "\n── 响应体 ──\n") + body.notice + "\n" + body.text;
+                + (r.sse ? "\n── SSE 事件 ──\n" : r.webSocket ? "\n── 消息 ──\n" : "\n── 响应体 ──\n") + body.notice + "\n" + body.text;
     }
 
     private static String overview(Net.Record r) {
@@ -243,6 +243,7 @@ final class Detail extends Dialog {
         }
         sb.append('\n');
 
+        if (!r.webSocket && Cors.visible(r)) sb.append(Cors.report(r)).append(Cors.related(r)).append('\n');
         String timing = r.webSocket ? "" : Perf.recordTimingText(r);
         if (timing.length() > 0) sb.append(timing).append('\n');
 

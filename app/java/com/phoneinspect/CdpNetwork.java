@@ -38,6 +38,7 @@ final class CdpNetwork extends WebSocketListener {
     private static final int MAX_PENDING = 200;
     private static final int FRAME = 1, ENABLE = 2;
     private final Net.Store store;
+    private final Object session = new Object();
     private final Listener listener;
     private final OkHttpClient client = new OkHttpClient.Builder()
             .proxy(Proxy.NO_PROXY).socketFactory(DevToolsSocket.FACTORY)
@@ -150,11 +151,18 @@ final class CdpNetwork extends WebSocketListener {
                         if ("Preflight".equals(p.optString("type"))) f.r.preflight = true;
                         f.response(p.getJSONObject("response"));
                         f.r.cost = f.r.ttfbMs;
-                        f.pending();
                         String type = p.optString("type");
-                        if (!streamUnsupported && f.streamId == 0 && Replay.isText(f.r.mime)
+                        if ("text/event-stream".equalsIgnoreCase(f.r.mime.split(";", 2)[0].trim())
+                                && f.r.status == 200 && !"HEAD".equals(f.r.method)) {
+                            f.events = new SseStream();
+                            f.r.sse = true;
+                            f.nativeEvents = "EventSource".equals(type);
+                            if (!f.nativeEvents && streamUnsupported) f.events.warning = "内核不支持流式读取";
+                        }
+                        f.pending();
+                        if (!f.nativeEvents && !streamUnsupported && f.streamId == 0 && Replay.isText(f.r.mime)
                                 && !"HEAD".equals(f.r.method) && f.r.status != 204 && f.r.status != 304
-                                && (f.r.mainFrame || f.r.url.startsWith("blob:")
+                                && (f.r.sse || f.r.mainFrame || f.r.url.startsWith("blob:")
                                     || "XHR".equals(type) || "Fetch".equals(type))) {
                             f.streamId = ++nextId;
                             streams.put(nextId, f);
@@ -162,10 +170,22 @@ final class CdpNetwork extends WebSocketListener {
                         }
                     }
                     break;
+                case "Network.eventSourceMessageReceived":
+                    Flight source = running.get(id);
+                    if (source != null && source.nativeEvents) {
+                        source.r.cost = source.elapsed(p);
+                        source.events.message(p.optString("eventName"), p.optString("eventId"),
+                                p.optString("data"), source.elapsed(p));
+                        source.schedule();
+                    }
+                    break;
                 case "Network.dataReceived":
                     Flight data = running.get(id);
                     if (data != null) {
                         data.bytes += Math.max(0, p.optLong("dataLength"));
+                        if (data.events != null) data.r.cost = data.elapsed(p);
+                        if (data.events != null && !data.nativeEvents && p.has("data"))
+                            data.chunk(p.optString("data"), data.elapsed(p));
                         if (data.prefix != null) data.prefix.add(p.optString("data"));
                     }
                     break;
@@ -191,14 +211,31 @@ final class CdpNetwork extends WebSocketListener {
         } else {
             Flight stream = streams.remove(id);
             if (stream != null) {
-                if (result != null) {
+                if (stream.events != null) {
+                    if (result == null) {
+                        stream.events.warning = "内核未提供流式数据";
+                        stream.schedule();
+                    } else stream.chunk(result.optString("bufferedData"), stream.r.ttfbMs);
+                } else if (result != null) {
                     stream.prefix = new CdpPrefix();
                     stream.prefix.add(result.optString("bufferedData"));
-                } else if (error != null && error.optInt("code") == -32601) streamUnsupported = true;
+                }
+                if (error != null && error.optInt("code") == -32601) streamUnsupported = true;
                 return;
             }
             Flight f = bodies.remove(id);
             if (f == null) return;
+            if (f.events != null) {
+                // A short Fetch response can finish before streamResourceContent is acknowledged.
+                if (result != null && result.has("body")) {
+                    String raw = result.optString("body");
+                    f.events = new SseStream();
+                    if (result.optBoolean("base64Encoded")) f.events.chunk(raw, f.r.cost);
+                    else f.events.feed(raw.getBytes(java.nio.charset.StandardCharsets.UTF_8), f.r.cost);
+                    f.endEvents("结束后补读");
+                } else f.endEvents("未取得流内容");
+                return;
+            }
             if (error != null) {
                 f.body = Net.Body.missing(f.r, error.optString("message"));
             } else if (result != null && result.has("body")) {
@@ -349,6 +386,10 @@ final class CdpNetwork extends WebSocketListener {
         r.kind = Net.Record.KIND_CDP;
         r.url = url;
         r.method = req.optString("method");
+        r.session = session;
+        r.cdpId = id;
+        JSONObject initiator = p.optJSONObject("initiator");
+        if (initiator != null) r.initiatorId = initiator.optString("requestId");
         r.requestHeaders = headers(req.optJSONObject("headers"));
         r.preflight = preflight(r.method, p.optString("type"), r.requestHeaders);
         r.navId = page.id;
@@ -373,8 +414,20 @@ final class CdpNetwork extends WebSocketListener {
         if (failed) {
             r.kind = p.optBoolean("canceled") ? Net.Record.KIND_CANCELED : Net.Record.KIND_FAILED;
             r.note = p.optString("errorText", "加载失败");
+            JSONObject cors = p.optJSONObject("corsErrorStatus");
+            if (cors != null) {
+                r.corsError = cors.optString("corsError");
+                r.corsParam = Net.Body.prefix(cors.optString("failedParameter"), 256);
+                r.note = "CORS · " + r.corsError;
+            }
             String stage = r.status < 0 ? "未收到响应头" : "响应未读完";
             f.body = new Net.Body("", stage + " · " + r.note + " · " + Perf.ms(r.cost), false);
+        } else if (f.events != null) {
+            if (!f.nativeEvents && f.events.count == 0 && f.bytes > 0 && f.bytes <= MAX_TEXT_BYTES) {
+                bodies.put(++nextId, f);
+                send(nextId, "Network.getResponseBody", new JSONObject().put("requestId", id));
+            } else f.endEvents("已结束");
+            return;
         } else if (!"HEAD".equals(r.method) && r.status != 204 && r.status != 304) {
             if (!r.preflight && !Replay.isText(r.mime) && !r.url.startsWith("blob:")) f.body = new Net.Body("", "非文本响应，未读取正文 · " + r.mime, false);
             else if (r.size > MAX_TEXT_BYTES) f.body = new Net.Body("", "响应超过 2 MiB，跳过完整读取", false);
@@ -387,7 +440,8 @@ final class CdpNetwork extends WebSocketListener {
         } else {
             f.body = new Net.Body("", r.method + " · HTTP " + r.status + " 不含响应正文", true);
         }
-        f.publish();
+        if (f.events != null) f.endEvents(r.kind == Net.Record.KIND_CANCELED ? "连接已取消" : r.note);
+        else f.publish();
     }
 
     static boolean preflight(String method, String type, String headers) {
@@ -418,15 +472,55 @@ final class CdpNetwork extends WebSocketListener {
         long bytes;
         int streamId;
         CdpPrefix prefix;
+        SseStream events;
+        boolean nativeEvents, scheduled;
+        final Runnable flush = () -> {
+            synchronized (CdpNetwork.this) {
+                scheduled = false;
+                if (!stopped && events != null && epoch == store.generation()) pending();
+            }
+        };
+
+        long elapsed(JSONObject p) {
+            return Math.max(0, Math.round((p.optDouble("timestamp", start) - start) * 1000));
+        }
+
+        void chunk(String encoded, long ms) {
+            int before = events.count;
+            events.chunk(encoded, ms);
+            if (before != events.count || !events.warning.isEmpty()) schedule();
+        }
+
+        void schedule() {
+            if (!scheduled && epoch == store.generation()) {
+                scheduled = true;
+                store.main.postDelayed(flush, 300);
+            }
+        }
+
+        void endEvents(String state) {
+            store.main.removeCallbacks(flush);
+            r.size = bytes;
+            r.note = "SSE · " + events.count + " 条 · " + state;
+            body = events.snapshot(state, false);
+            events = null;
+            r.body = body;
+            store.addObserved(r, epoch);
+        }
         String encoding = "";
         Net.Body body = new Net.Body("", "", true);
 
         void pending() {
-            r.body = new Net.Body("", "已收到响应头，正在等待正文", false, true);
+            if (events != null) {
+                r.note = "SSE · " + events.count + " 条 · 接收中";
+                r.size = bytes;
+                r.body = events.snapshot("接收中", true);
+            } else r.body = new Net.Body("", "已收到响应头，正在等待正文", false, true);
             store.addObserved(r, epoch);
         }
 
         void interrupt() {
+            if (events != null) { endEvents("监听结束"); return; }
             if (r.body.pending) {
                 Net.Body interrupted = new Net.Body("", "CDP 已断开，正文未采集完成", false);
                 store.finishStream(r, prefix == null ? interrupted : prefix.recover(interrupted, encoding));

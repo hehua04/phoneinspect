@@ -87,7 +87,8 @@ public class PanelAdapter extends BaseAdapter {
         if (filterNet == FILTER_FAIL && !isFail(r)) return false;
         if (filterNet == FILTER_MAIN && !r.mainFrame) return false;
         if (filterText.length() == 0) return true;
-        return has(r.url) || has(r.finalUrl) || has(r.method) || has(r.note) || (r.preflight && has("预检 Preflight"));
+        return has(r.url) || has(r.finalUrl) || has(r.method) || has(r.note) || (r.preflight && has("预检 Preflight"))
+                || (has("CORS") && !r.webSocket && Cors.visible(r));
     }
 
     private boolean isFail(Net.Record r) {
@@ -407,7 +408,7 @@ public class PanelAdapter extends BaseAdapter {
 
     private String subOf(Net.Record r) {
         StringBuilder sb = new StringBuilder();
-        if (r.webSocket) return r.note;
+        if (r.webSocket || r.sse) return r.note;
         if (r.preflight) sb.append("预检 · ");
         if (r.url.startsWith("blob:")) sb.append("Blob · ");
         if (r.mainFrame) sb.append("主文档");

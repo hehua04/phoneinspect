@@ -17,7 +17,13 @@ public class Net {
     public static final int PROTO_H1 = 1;
     public static final int PROTO_H2 = 2;
 
-    public static class Record {
+    public static class Record implements Cloneable {
+        // Body and string fields are immutable; a later stream update replaces the reference.
+        Record snapshot() {
+            try { return (Record) super.clone(); }
+            catch (CloneNotSupportedException impossible) { throw new AssertionError(impossible); }
+        }
+
         /**
          * 一条记录最终落在哪个出口。status=-1 曾经同时代表"没发请求""发了但没回填""真的失败"
          * 三种情况，界面只能一律显示 ERR · 未拦截，把失败原因也吞掉了。
@@ -41,6 +47,9 @@ public class Net {
         public String url = "";
         public String requestHeaders = "";
         public boolean cdp, webSocket, preflight;
+        boolean sse;
+        Object session;
+        String cdpId = "", initiatorId = "", corsError = "", corsParam = "";
         volatile TlsInfo browserTls;
         okhttp3.Handshake handshake;
         boolean tlsException;

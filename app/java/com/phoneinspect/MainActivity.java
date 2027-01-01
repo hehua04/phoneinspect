@@ -251,7 +251,7 @@ public class MainActivity extends Activity {
             + "<h1>PhoneInspect</h1>"
             + "<p class=sub>在地址栏输入网址，下方面板会实时列出每个请求的状态码、耗时与完整响应头。</p>"
             + "<div class=card><div class=t>CDP · 实验</div><div class=d>先点 CDP 再打开网页。"
-            + "直连本机 WebView 查看 POST、Blob、WebSocket 消息和耗时，不重发。请求体可能包含敏感信息，默认不导出。</div></div>"
+            + "直连本机 WebView 查看 POST、Blob、WebSocket、SSE、CORS 和耗时，不重发。请求体可能包含敏感信息，默认不导出。</div></div>"
             + "<div class=card><div class=t>拦截 GET</div><div class=d>原生层重发 GET 请求，可以看到 "
             + "<b>状态码、全部响应头、Set-Cookie、重定向链</b>。排查接口问题用这个。</div></div>"
             + "<div class=card><div class=t>仅记录</div><div class=d>只记录 URL 和请求头，不改动真实流量。"
@@ -2038,6 +2038,7 @@ public class MainActivity extends Activity {
         sb.append("说明\n");
         sb.append("· 拦截模式下 GET 请求由原生层重发一次，因此能看到状态码、完整响应头、")
                 .append("Set-Cookie 和重定向链。\n");
+        sb.append("· 网络导出支持 HAR，默认省略查询参数、敏感头和正文。CDP 下可搜索 SSE 查看实时事件，搜索 CORS 查看跨域请求概览。\n");
         sb.append("· 诊断：横滑标签栏进入，或从请求详情带入域名。仅主动测试根路径，不带登录凭据。\n");
         sb.append("· CDP 直接观察 WebView，不重放。可看内核提供的 POST 请求体、文本响应、Blob 请求和 WebSocket 消息，文件字段可能省略。其他模式只记录 POST 请求信息。\n");
         sb.append("· 页面出现异常时，切到「仅记录」或「关闭」做对比。\n");
@@ -2066,8 +2067,51 @@ public class MainActivity extends Activity {
 
     // ---- 导出 / 分享 ----
 
+    private boolean writingHar;
+
     private void exportAll() {
-        exportText(buildExport());
+        if (tab != PanelAdapter.TAB_NET) { exportText(buildExport()); return; }
+        new AlertDialog.Builder(this).setTitle("导出网络记录")
+                .setItems(new String[]{"保存 HAR 1.2…", "分享 TXT…", "保存 TXT…"}, (d, which) -> {
+                    if (which == 0) {
+                        android.widget.CheckBox include = new android.widget.CheckBox(this);
+                        include.setText("包含查询参数、敏感头及可用正文");
+                        new AlertDialog.Builder(this).setTitle("保存 HAR 1.2")
+                                .setMessage("导出全部 HTTP(S) 记录，不受筛选影响。默认省略查询参数、非必要头和正文。域名、路径与 IP 仍可能敏感。\n\n勾选后可能包含 Cookie、令牌和个人数据，请勿公开分享。")
+                                .setView(include).setNegativeButton("取消", null)
+                                .setPositiveButton("保存", (dialog, button) -> saveHar(include.isChecked())).show();
+                    } else {
+                        String text = buildExport();
+                        if (text == null) { Toast.makeText(this, "还没有记录", Toast.LENGTH_SHORT).show(); return; }
+                        if (which == 1) shareExport(text); else saveExport(text, ".txt");
+                    }
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private void saveHar(boolean full) {
+        if (writingHar || pendingExportName != null) return;
+        List<Net.Record> records = Har.snapshot(store);
+        if (records.isEmpty()) { Toast.makeText(this, "没有可导出的 HTTP(S) 请求", Toast.LENGTH_SHORT).show(); return; }
+        writingHar = true;
+        new Thread(() -> {
+            File temp = null;
+            try {
+                temp = File.createTempFile("pending-export-", ".har", getCacheDir());
+                Har.write(temp, records, full);
+                File file = temp;
+                runOnUiThread(() -> {
+                    writingHar = false;
+                    if (isDestroyed() || isFinishing() || pendingExportName != null) { file.delete(); return; }
+                    pickDestination(file, ".har", "application/har+json");
+                });
+            } catch (Exception e) {
+                if (temp != null) temp.delete();
+                runOnUiThread(() -> {
+                    writingHar = false;
+                    if (!isDestroyed()) Toast.makeText(this, "HAR 写入失败", Toast.LENGTH_LONG).show();
+                });
+            }
+        }, "PhoneInspect-HAR").start();
     }
 
     void exportText(final String text) {
@@ -2229,17 +2273,27 @@ public class MainActivity extends Activity {
     }
 
     void saveExport(String text, String extension) {
-        if (pendingExportName != null) return;
-        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType(".pem".equals(extension) ? "application/x-pem-file" : "text/plain");
-        i.putExtra(Intent.EXTRA_TITLE, "phoneinspect-" + exportStamp() + extension);
+        if (pendingExportName != null || writingHar) return;
+        File pending = null;
         try {
-            File pending = File.createTempFile("pending-export-", ".txt", getCacheDir());
-            pendingExportName = pending.getName();
+            pending = File.createTempFile("pending-export-", ".txt", getCacheDir());
             try (FileOutputStream out = new FileOutputStream(pending)) {
                 out.write(text.getBytes("UTF-8"));
             }
+            pickDestination(pending, extension, ".pem".equals(extension) ? "application/x-pem-file" : "text/plain");
+        } catch (Exception e) {
+            if (pending != null) pending.delete();
+            Toast.makeText(this, "无法开始保存：" + e, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void pickDestination(File pending, String extension, String mime) {
+        pendingExportName = pending.getName();
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(mime);
+        i.putExtra(Intent.EXTRA_TITLE, "phoneinspect-" + exportStamp() + extension);
+        try {
             startActivityForResult(i, REQ_EXPORT_SAVE);
         } catch (Exception e) {
             clearPendingExport();
@@ -2299,20 +2353,27 @@ public class MainActivity extends Activity {
             return;
         }
 
-        try {
-            if (pendingExportName == null) throw new Exception("导出内容已丢失");
-            File pending = new File(getCacheDir(), pendingExportName);
-            if (!pending.isFile()) throw new Exception("导出内容已丢失");
-            try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
-                if (out == null) throw new Exception("无法写入所选位置");
-                Files.copy(pending.toPath(), out);
-            }
-            Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
-        } catch (Exception e) {
-            Toast.makeText(this, "保存失败：" + e, Toast.LENGTH_SHORT).show();
-        } finally {
-            clearPendingExport();
+        if (pendingExportName == null) {
+            Toast.makeText(this, "导出内容已丢失", Toast.LENGTH_SHORT).show();
+            return;
         }
+        File pending = new File(getCacheDir(), pendingExportName);
+        pendingExportName = null;
+        Uri destination = data.getData();
+        new Thread(() -> {
+            try {
+                if (!pending.isFile()) throw new Exception("导出内容已丢失");
+                try (OutputStream out = getContentResolver().openOutputStream(destination)) {
+                    if (out == null) throw new Exception("无法写入所选位置");
+                    Files.copy(pending.toPath(), out);
+                }
+                runOnUiThread(() -> Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show());
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "保存失败：" + e, Toast.LENGTH_SHORT).show());
+            } finally {
+                pending.delete();
+            }
+        }, "PhoneInspect-save").start();
     }
 
     private TextView tabBtn(final int t) {

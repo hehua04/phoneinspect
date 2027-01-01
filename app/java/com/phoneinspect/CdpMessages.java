@@ -26,9 +26,13 @@ final class CdpMessages {
     String counts() { return "↑ " + sent + "  ↓ " + received; }
 
     Net.Body snapshot(String state, boolean live) {
+        return transcript(state + " · " + counts(), live);
+    }
+
+    Net.Body transcript(String state, boolean live) {
         StringBuilder text = new StringBuilder(chars);
         for (String line : lines) text.append(line);
-        return new Net.Body(text.toString(), state + " · " + counts()
+        return new Net.Body(text.toString(), state
                 + (dropped == 0 ? "" : " · 已移除较早 " + dropped + " 条"), false, live);
     }
 }

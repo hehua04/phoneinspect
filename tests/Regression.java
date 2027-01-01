@@ -48,6 +48,69 @@ public final class Regression {
                 && adapter.recordFor(null, 400).id == 6, "unassigned and eviction");
     }
 
+    private static void preview6() {
+        SseStream stream = new SseStream();
+        byte[] bytes = ("\ufeff: ping\r\nid: 3\r\nevent: tick\r\ndata: 中文\r\ndata: next\r\n\r\n"
+                + "data: again\r\rdata: unfinished").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        for (byte b : bytes) stream.feed(new byte[]{b}, 42);
+        Net.Body live = stream.snapshot("live", true);
+        check(stream.count == 2 && live.pending && live.text.contains("tick · id 3\n中文\nnext")
+                && live.text.contains("message · id 3\nagain") && !live.text.contains("unfinished"),
+                "SSE UTF8 splits, CRLF, comments, id persistence, EOF");
+        SseStream split = new SseStream();
+        split.chunk("ZGF0YTog", 1);
+        split.chunk("YQoK", 2);
+        check(split.count == 1 && split.snapshot("", false).text.contains("\na\n"), "fetch chunks");
+        split.chunk("!!!", 3);
+        check(!split.warning.isEmpty(), "invalid SSE chunk");
+        stream.message("hello", "id", repeat('a', 10000), 0);
+        check(stream.snapshot("", false).text.contains("截断"), "SSE truncation");
+        for (int i = 0; i < 105; i++) stream.message("", "", "value" + i, i);
+        Net.Body finalBody = stream.snapshot("done", false);
+        check(!finalBody.pending && !finalBody.text.contains("tick") && finalBody.notice.contains("移除较早 8 条"),
+                "bounded SSE history");
+        Net.Record r = new Net.Record();
+        r.url = "https://user:pass@example.org/demo?query=secret#fragment";
+        r.method = "PUT";
+        r.cdpId = "1";
+        r.session = new Object();
+        r.corsError = "PreflightMissingAllowOriginHeader";
+        check(Cors.visible(r) && Cors.report(r).contains("缺少 Access-Control-Allow-Origin"), "native CORS error");
+        Net.Record pre = new Net.Record();
+        pre.session = r.session;
+        pre.url = r.url;
+        pre.method = "OPTIONS";
+        pre.preflight = true;
+        pre.status = 200;
+        pre.cdpId = "2";
+        pre.initiatorId = "1";
+        pre.requestHeaders = "origin: https://a.example\nAccess-Control-Request-Method: PUT";
+        pre.responseHeaders = "Access-Control-Allow-Origin: https://b.example";
+        store.clearRecords();
+        store.addRecord(pre);
+        store.addRecord(r);
+        check(Cors.report(pre).contains("不匹配") && Cors.related(r).contains("OPTIONS  HTTP 200")
+                && Cors.related(pre).contains("关联请求"), "CORS association by initiator");
+        pre.session = new Object();
+        check(Cors.related(r).isEmpty(), "do not guess across CDP sessions");
+        check(Cors.reason("HeaderDisallowedByPreflightResponse").contains("Allow-Headers")
+                && Cors.reason("MethodDisallowedByPreflightResponse").contains("Allow-Methods"), "preflight reasons");
+        check(Har.url(r.url, false).toString().equals("https://example.org/demo")
+                && Har.url(r.url, true).toString().equals("https://example.org/demo?query=secret"), "HAR URL privacy");
+        check(!Har.allowed("Cookie", false) && !Har.allowed("Set-Cookie", false)
+                && !Har.allowed("aUthorization", false) && !Har.allowed("X-secret", false)
+                && Har.allowed("Content-Type", false) && Har.allowed("Cookie", true), "HAR headers");
+        r.cost = 140; r.ttfbMs = 100; r.tcpMs = 20; r.tlsMs = 30; r.dnsMs = 10; r.waitMs = 35;
+        check(java.util.Arrays.equals(Har.timings(r), new long[]{10,50,30,5,35,40}), "HAR ssl included in connect");
+        Net.Record blob = new Net.Record();
+        blob.url = "blob:https://example.org/id";
+        store.addRecord(blob);
+        List<Net.Record> copy = Har.snapshot(store);
+        r.url = "";
+        check(copy.size() == 2 && !copy.get(1).url.isEmpty(), "HTTP-only snapshot");
+        store.clearRecords();
+    }
+
     private static void preview5() throws Exception {
         Net.Record r = new Net.Record();
         r.method = "POST";
@@ -624,6 +687,7 @@ public final class Regression {
         bodies();
         perfModel();
         replayTiming();
+        preview6();
         preview5();
         lab();
         cdp();
