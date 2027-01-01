@@ -38,13 +38,13 @@ final class Har {
         return rows;
     }
 
-    static void write(File file, List<Net.Record> rows, boolean full) throws IOException {
+    static void write(File file, List<Net.Record> rows, boolean full, String version) throws IOException {
         SimpleDateFormat date = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
         date.setTimeZone(TimeZone.getTimeZone("UTC"));
         try (JsonWriter w = new JsonWriter(new BufferedWriter(new OutputStreamWriter(
                 new FileOutputStream(file), StandardCharsets.UTF_8)))) {
             w.beginObject().name("log").beginObject().name("version").value("1.2");
-            w.name("creator").beginObject().name("name").value("PhoneInspect").name("version").value("2.0.0-preview6").endObject();
+            w.name("creator").beginObject().name("name").value("PhoneInspect").name("version").value(version).endObject();
             w.name("entries").beginArray();
             for (Net.Record r : rows) {
                 HttpUrl u = url(r.url, full);

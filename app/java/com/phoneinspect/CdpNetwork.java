@@ -55,6 +55,21 @@ final class CdpNetwork extends WebSocketListener {
     private boolean stopped;
     private String mainFrame;
     private int nextId = ENABLE;
+    private int cookieId = -1;
+    interface CookieReply { void accept(JSONArray cookies); }
+    private CookieReply cookieReply;
+
+    synchronized void cookies(String url, CookieReply reply) {
+        if (stopped || socket == null) { store.main.post(() -> reply.accept(null)); return; }
+        cookieId = ++nextId;
+        cookieReply = reply;
+        try {
+            send(cookieId, "Network.getCookies", new JSONObject().put("urls", new JSONArray().put(url)));
+        } catch (JSONException e) {
+            cookieReply = null;
+            store.main.post(() -> reply.accept(null));
+        }
+    }
 
     CdpNetwork(Net.Store store, Listener listener) {
         this.store = store;
@@ -91,6 +106,7 @@ final class CdpNetwork extends WebSocketListener {
     synchronized void stop() {
         if (stopped) return;
         stopped = true;
+        cookieReply = null;
         store.main.removeCallbacks(timeout);
         if (socket != null) socket.cancel();
         client.dispatcher().cancelAll();
@@ -198,7 +214,12 @@ final class CdpNetwork extends WebSocketListener {
     }
 
     private void reply(int id, JSONObject result, JSONObject error) throws JSONException {
-        if (id == FRAME) {
+        if (id == cookieId && cookieReply != null) {
+            CookieReply reply = cookieReply;
+            cookieReply = null;
+            JSONArray cookies = result == null ? null : result.optJSONArray("cookies");
+            store.main.post(() -> reply.accept(cookies));
+        } else if (id == FRAME) {
             if (result == null) { fail("无法读取主框架"); return; }
             mainFrame = result.getJSONObject("frameTree").getJSONObject("frame").getString("id");
             send(ENABLE, "Network.enable", new JSONObject()

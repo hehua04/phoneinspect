@@ -81,7 +81,9 @@ public class MainActivity extends Activity {
 
     private static final int REQ_EXPORT_SAVE = 1001;
     private static final String STATE_PENDING_EXPORT = "pendingExport";
-    private static final int TAB_PERF = 5, TAB_LAB = 6;
+    private static final int TAB_PERF = 5, TAB_LAB = 6, TAB_STORAGE = 7;
+    private StorageView storage;
+    private TextView tabStorage;
     private LabView lab;
     private TextView tabLab;
 
@@ -701,6 +703,7 @@ public class MainActivity extends Activity {
         tabSrc = tabBtn(PanelAdapter.TAB_SRC);
         tabPerf = tabBtn(TAB_PERF);
         tabLab = tabBtn(TAB_LAB);
+        tabStorage = tabBtn(TAB_STORAGE);
         tabInfo = tabBtn(PanelAdapter.TAB_INFO);
         tabs.addView(tabNet);
         tabs.addView(tabLog);
@@ -708,6 +711,7 @@ public class MainActivity extends Activity {
         tabs.addView(tabSrc);
         tabs.addView(tabPerf);
         tabs.addView(tabLab);
+        tabs.addView(tabStorage);
         tabs.addView(tabInfo);
         hs.addView(tabs);
         head.addView(hs, new LinearLayout.LayoutParams(0,
@@ -791,6 +795,9 @@ public class MainActivity extends Activity {
 
         perfView = buildPerfView();
         content.addView(perfView, full());
+
+        storage = new StorageView(this, web);
+        content.addView(storage, full());
 
         lab = new LabView(this);
         content.addView(lab, full());
@@ -1259,7 +1266,12 @@ public class MainActivity extends Activity {
             return handle(r);
         }
 
+        public void doUpdateVisitedHistory(WebView v, String url, boolean reload) {
+            if (tab == TAB_STORAGE && !reload) storage.locationChanged();
+        }
+
         public void onPageStarted(WebView v, String u, Bitmap f) {
+            if (storage != null) storage.reset();
             if (mode == Net.MODE_CDP) store.navigation.cdpStarted(u, v.getUrl());
             else store.navigation.started(u, v.getUrl());
             store.main.removeCallbacks(perfCollectTask);
@@ -1287,6 +1299,7 @@ public class MainActivity extends Activity {
         }
 
         public void onPageFinished(WebView v, String u) {
+            if (tab == TAB_STORAGE && u != null && u.equals(v.getUrl())) storage.refresh();
             setUrlText(u);
             inject();
             if (pageStartId > 0) {
@@ -1590,6 +1603,7 @@ public class MainActivity extends Activity {
             @Override public void ready() {
                 if (cdpSession != session) return;
                 cdpReady = true;
+                if (tab == TAB_STORAGE) storage.refresh();
                 modeChip[Net.MODE_CDP].setText("CDP");
                 Toast.makeText(MainActivity.this, "CDP 已连接，记录后续请求", Toast.LENGTH_SHORT).show();
                 Runnable action = pendingNavigation;
@@ -1638,6 +1652,7 @@ public class MainActivity extends Activity {
             modeChip[i].setBackground(round(on ? C_ACC : 0xFF232830, 6));
         }
         if (tab == PanelAdapter.TAB_INFO) infoBody.setText(infoText());
+        if (tab == TAB_STORAGE) storage.refresh();
         if (m == Net.MODE_CDP) { connectCdp(); return; }
         if (toast) {
             String[] hint = {
@@ -1675,14 +1690,16 @@ public class MainActivity extends Activity {
         web.reload();
     }
 
+    CdpNetwork storageSession() { return cdpReady ? cdp : null; }
+
     private void setTab(int t) {
         if (tab == PanelAdapter.TAB_SRC && t != tab) activeReader().closeSearch();
         if (t != PanelAdapter.TAB_ELEM && pickOn) togglePick();
         tab = t;
 
-        TextView[] tabs = {tabNet, tabLog, tabElem, tabSrc, tabPerf, tabLab, tabInfo};
+        TextView[] tabs = {tabNet, tabLog, tabElem, tabSrc, tabPerf, tabLab, tabStorage, tabInfo};
         int[] ids = {PanelAdapter.TAB_NET, PanelAdapter.TAB_LOG, PanelAdapter.TAB_ELEM,
-                PanelAdapter.TAB_SRC, TAB_PERF, TAB_LAB, PanelAdapter.TAB_INFO};
+                PanelAdapter.TAB_SRC, TAB_PERF, TAB_LAB, TAB_STORAGE, PanelAdapter.TAB_INFO};
         for (int i = 0; i < tabs.length; i++) {
             boolean on = (ids[i] == t);
             tabs[i].setTextColor(on ? C_ACC : C_DIM);
@@ -1695,6 +1712,12 @@ public class MainActivity extends Activity {
         elementView.setVisibility(t == PanelAdapter.TAB_ELEM ? View.VISIBLE : View.GONE);
         sourceView.setVisibility(t == PanelAdapter.TAB_SRC ? View.VISIBLE : View.GONE);
         perfView.setVisibility(t == TAB_PERF ? View.VISIBLE : View.GONE);
+        storage.setVisibility(t == TAB_STORAGE ? View.VISIBLE : View.GONE);
+        if (t == TAB_STORAGE) {
+            storage.refresh();
+            tabStorage.post(() -> tabStorage.requestRectangleOnScreen(new Rect(0, 0,
+                    tabStorage.getWidth(), tabStorage.getHeight()), true));
+        } else storage.reset();
         lab.setVisibility(t == TAB_LAB ? View.VISIBLE : View.GONE);
         if (t == TAB_LAB) {
             lab.suggest(web.getUrl());
@@ -2039,6 +2062,7 @@ public class MainActivity extends Activity {
         sb.append("· 拦截模式下 GET 请求由原生层重发一次，因此能看到状态码、完整响应头、")
                 .append("Set-Cookie 和重定向链。\n");
         sb.append("· 网络导出支持 HAR，默认省略查询参数、敏感头和正文。CDP 下可搜索 SSE 查看实时事件，搜索 CORS 查看跨域请求概览。\n");
+        sb.append("· 存储：横滑面板标签，查看当前页面的 Cookie、Local Storage 和 Session Storage。点条目查看值，刷新可重新读取。\n");
         sb.append("· 诊断：横滑标签栏进入，或从请求详情带入域名。仅主动测试根路径，不带登录凭据。\n");
         sb.append("· CDP 直接观察 WebView，不重放。可看内核提供的 POST 请求体、文本响应、Blob 请求和 WebSocket 消息，文件字段可能省略。其他模式只记录 POST 请求信息。\n");
         sb.append("· 页面出现异常时，切到「仅记录」或「关闭」做对比。\n");
@@ -2097,7 +2121,7 @@ public class MainActivity extends Activity {
             File temp = null;
             try {
                 temp = File.createTempFile("pending-export-", ".har", getCacheDir());
-                Har.write(temp, records, full);
+                Har.write(temp, records, full, versionText());
                 File file = temp;
                 runOnUiThread(() -> {
                     writingHar = false;
@@ -2382,7 +2406,7 @@ public class MainActivity extends Activity {
                 : t == PanelAdapter.TAB_LOG ? "控制台 0"
                 : t == PanelAdapter.TAB_ELEM ? "元素"
                 : t == PanelAdapter.TAB_SRC ? "源码"
-                : t == TAB_PERF ? "性能" : t == TAB_LAB ? "诊断" : "信息");
+                : t == TAB_PERF ? "性能" : t == TAB_LAB ? "诊断" : t == TAB_STORAGE ? "存储" : "信息");
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.setGravity(Gravity.CENTER);
         tv.setPadding(dp(5), dp(6), dp(5), dp(6));
@@ -2519,7 +2543,11 @@ public class MainActivity extends Activity {
         boolean typingInPanel = imeOpen && panel.hasFocus();
         boolean show = panelOn && (expanded || !imeOpen || typingInPanel);
         panelSpace.setVisibility(show ? View.VISIBLE : View.GONE);
+        boolean changed = (panel.getVisibility() == View.VISIBLE) != show;
         panel.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (changed && tab == TAB_STORAGE) {
+            if (show) storage.refresh(); else storage.reset();
+        }
         fitAboveKeyboard();
     }
 
@@ -2545,6 +2573,7 @@ public class MainActivity extends Activity {
     }
 
     protected void onDestroy() {
+        if (storage != null) storage.reset();
         if (lab != null) lab.destroy();
         cdpSession++;
         if (cdp != null) cdp.stop();

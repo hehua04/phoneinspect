@@ -193,10 +193,18 @@ final class Detail extends Dialog {
         super.onStop();
     }
 
-    public static void copy(Context c, String s) {
+    public static void copy(Context c, String s) { copy(c, s, false); }
+
+    static void copy(Context c, String s, boolean sensitive) {
         try {
             ClipboardManager cm = (ClipboardManager) c.getSystemService(Context.CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(ClipData.newPlainText("phoneinspect", s));
+            ClipData clip = ClipData.newPlainText("phoneinspect", s);
+            if (sensitive) {
+                android.os.PersistableBundle extras = new android.os.PersistableBundle();
+                extras.putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true);
+                clip.getDescription().setExtras(extras);
+            }
+            cm.setPrimaryClip(clip);
             Toast.makeText(c, "已复制到剪贴板", Toast.LENGTH_SHORT).show();
         } catch (Throwable t) {
             Toast.makeText(c, "复制失败", Toast.LENGTH_SHORT).show();

@@ -44,8 +44,13 @@ final class CodeReader extends LinearLayout {
     private int[] visible;
     private final Runnable findLater = () -> search();
 
-    CodeReader(Context c) {
+    private final boolean sensitive;
+
+    CodeReader(Context c) { this(c, false); }
+
+    CodeReader(Context c, boolean sensitive) {
         super(c);
+        this.sensitive = sensitive;
         setOrientation(VERTICAL);
         setBackgroundColor(0xFF10141A);
         HorizontalScrollView tools = new HorizontalScrollView(c);
@@ -57,7 +62,7 @@ final class CodeReader extends LinearLayout {
         button(bar, "搜索", this::openSearch);
         format = button(bar, "原文", () -> load(!pretty));
         button(bar, "复制", () -> {
-            if (doc != null) Detail.copy(c, headers ? original : doc.text);
+            if (doc != null) Detail.copy(c, headers ? original : doc.text, sensitive);
         });
         highlight = button(bar, "高亮", () -> { color = !color; restyle(); });
         wrapping = button(bar, "换行", () -> { wrap = !wrap; restyle(); });
@@ -349,7 +354,7 @@ final class CodeReader extends LinearLayout {
             int end = doc.text.indexOf('\n', start);
             if (pretty && end >= 0 && doc.text.startsWith("  ", end+1)) end = doc.text.indexOf('\n', end+1);
             String field = doc.text.substring(start, end < 0 ? doc.text.length() : end);
-            Detail.copy(getContext(), pretty ? field.replace("\n  ", " ") : field);
+            Detail.copy(getContext(), pretty ? field.replace("\n  ", " ") : field, sensitive);
             return true;
         }
         if (range < 0) {
@@ -357,7 +362,7 @@ final class CodeReader extends LinearLayout {
             message("已选起点，长按结束行号复制 · 返回取消");
         } else {
             int first = Math.min(range, row), last = Math.max(range, row);
-            Detail.copy(getContext(), doc.text.substring(doc.start(first), doc.end(last)));
+            Detail.copy(getContext(), doc.text.substring(doc.start(first), doc.end(last)), sensitive);
             range = -1;
             message(notice);
         }

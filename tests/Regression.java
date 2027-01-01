@@ -48,6 +48,16 @@ public final class Regression {
                 && adapter.recordFor(null, 400).id == 6, "unassigned and eviction");
     }
 
+    private static void storage() {
+        StorageData.Item item = new StorageData.Item("Token", "private-value", "example.org · HttpOnly", -1);
+        check(item.matches("token") && item.matches("httponly") && item.matches("example.org"),
+                "storage filter keys and cookie attributes");
+        check(!item.matches("private-value"), "filter ignores hidden values");
+        check(new StorageData.Item("", null, "", 0).label().contains("空键名"), "empty storage key");
+        check(StorageData.expires(true, -1).equals("会话结束")
+                && StorageData.expires(false, 1).equals("1970-01-01 00:00:01 UTC"), "cookie expiry UTC");
+    }
+
     private static void preview6() {
         SseStream stream = new SseStream();
         byte[] bytes = ("\ufeff: ping\r\nid: 3\r\nevent: tick\r\ndata: 中文\r\ndata: next\r\n\r\n"
@@ -687,6 +697,7 @@ public final class Regression {
         bodies();
         perfModel();
         replayTiming();
+        storage();
         preview6();
         preview5();
         lab();
