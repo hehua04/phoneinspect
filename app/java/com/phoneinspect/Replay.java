@@ -792,7 +792,7 @@ public class Replay {
         return "GBK";
     }
 
-    private static boolean isText(String mime) {
+    static boolean isText(String mime) {
         if (mime == null) return false;
         String m = mime.toLowerCase();
         return m.startsWith("text/") || m.contains("json") || m.contains("xml")

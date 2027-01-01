@@ -17,21 +17,23 @@ import static android.view.ViewGroup.LayoutParams.*;
 /** A full-window overlay. The host WebView and the filtered network list stay attached. */
 final class Detail extends Dialog {
     private final Net.Record record;
-    private final CodeReader[] pages = new CodeReader[4];
-    private final TextView[] tabs = new TextView[4];
+    private final CodeReader[] pages;
+    private final TextView[] tabs;
     private final FrameLayout content;
     private final TextView summary;
     private int current;
+    private boolean paused;
     private Net.Body lastBody;
+    private String lastRequest, lastResponse;
     private final Runnable monitor = new Runnable() {
         public void run() {
             if (!isShowing()) return;
-            if (lastBody != record.body) refreshBody();
+            if (!paused && lastBody != record.body) refreshBody();
             if (lastBody.pending) content.postDelayed(this, 500);
         }
     };
 
-    static Detail show(Activity activity, Net.Record record, Runnable onClose) {
+    static Detail show(MainActivity activity, Net.Record record, Runnable onClose) {
         Detail d = new Detail(activity, record);
         d.setOnDismissListener(ignored -> onClose.run());
         d.show();
@@ -42,7 +44,7 @@ final class Detail extends Dialog {
         return d;
     }
 
-    private Detail(Activity a, Net.Record r) {
+    private Detail(MainActivity a, Net.Record r) {
         super(a, android.R.style.Theme_Material_NoActionBar);
         record = r;
         LinearLayout root = new LinearLayout(getContext());
@@ -59,6 +61,12 @@ final class Detail extends Dialog {
         name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         name.setOnLongClickListener(v -> { copy(a, r.url); return true; });
         top.addView(name, new LinearLayout.LayoutParams(0, MATCH_PARENT, 1));
+        if (NetLab.root(r.url) != null) {
+            TextView diagnose = title("诊断");
+            diagnose.setTextColor(0xFF87BCFF);
+            diagnose.setOnClickListener(v -> { dismiss(); a.diagnose(r); });
+            top.addView(diagnose, dp(48), MATCH_PARENT);
+        }
         TextView all = title("复制全部");
         all.setTextColor(0xFF87BCFF);
         all.setOnClickListener(v -> copy(a, build(r)));
@@ -69,19 +77,30 @@ final class Detail extends Dialog {
         summary.setTextSize(12);
         summary.setPadding(dp(6), dp(6), dp(6), dp(6));
         root.addView(summary, MATCH_PARENT, WRAP_CONTENT);
+        if (record.webSocket) summary.setOnClickListener(v -> {
+            if (!paused && !lastBody.pending) return;
+            paused = !paused;
+            if (paused) summary.setText("已暂停显示 · 点此继续");
+            else refreshBody();
+        });
         LinearLayout bar = new LinearLayout(getContext());
         root.addView(bar, MATCH_PARENT, dp(44));
-        String[] labels = {"概览", "请求头", "响应头", "响应体"};
+        String[] labels = r.cdp && (!r.requestBody.isEmpty() || !r.requestNotice.isEmpty())
+                ? new String[]{"概览", "请求头", "响应头", "响应体", "请求体"}
+                : new String[]{"概览", "请求头", "响应头", "响应体"};
+        if (r.webSocket) labels[3] = "消息";
+        tabs = new TextView[labels.length];
+        pages = new CodeReader[labels.length];
         for (int i = 0; i < tabs.length; i++) {
             final int index = i;
             tabs[i] = title(labels[i]);
             tabs[i].setOnClickListener(v -> select(index));
-            bar.addView(tabs[i], new LinearLayout.LayoutParams(0, MATCH_PARENT, 1));
+            bar.addView(tabs[i], i == 4 ? 2 : i, new LinearLayout.LayoutParams(0, MATCH_PARENT, 1));
         }
         content = new FrameLayout(getContext());
         root.addView(content, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
         refreshBody();
-        select(0);
+        select(r.webSocket ? 3 : 0);
     }
 
     private int dp(int n) { return PanelAdapter.dp(getContext(), n); }
@@ -101,8 +120,12 @@ final class Detail extends Dialog {
         if (pages[index] == null) {
             CodeReader page = pages[index] = new CodeReader(getContext());
             content.addView(page, MATCH_PARENT, MATCH_PARENT);
-            if (index == 0) refreshBody();
-            else if (index == 3) showBody(record.body);
+            if (index == 0) pages[0].show(overview(record), CodeDocument.HEADERS, "", true);
+            else if (index == 3) showBody(lastBody);
+            else if (index == 4) {
+                String text = record.requestBody;
+                page.show(text, CodeDocument.language("", text), record.requestNotice, record.requestNotice.isEmpty());
+            }
             else {
                 String text = index == 1 ? record.requestHeaders : record.responseHeaders;
                 page.showHeaders(text);
@@ -118,20 +141,26 @@ final class Detail extends Dialog {
     private void refreshBody() {
         Net.Body body = lastBody = record.body;
         String status = statusOf(record);
-        if (record.kind == Net.Record.KIND_INTERCEPTED) {
+        if (record.webSocket) status = "WS  " + status + "  " + record.note + (body.pending ? " · 点此暂停" : "");
+        else if (record.cdp && record.status < 0 && body.pending) status = "等待响应头";
+        else if (record.kind == Net.Record.KIND_INTERCEPTED || record.kind == Net.Record.KIND_CDP) {
             boolean streaming = record.body != null && record.body.pending;
             status += "   " + record.protocol + "   " + (streaming ? "≥" : "")
                     + record.cost + " ms   " + record.size + " B";
         }
         summary.setText("#" + record.navId + "   " + status);
         if (pages[0] != null) pages[0].show(overview(record), CodeDocument.HEADERS, "", true);
+        if (pages[1] != null && !record.requestHeaders.equals(lastRequest)) pages[1].showHeaders(record.requestHeaders);
+        if (pages[2] != null && !record.responseHeaders.equals(lastResponse)) pages[2].showHeaders(record.responseHeaders);
+        lastRequest = record.requestHeaders;
+        lastResponse = record.responseHeaders;
         if (pages[3] != null) showBody(body);
     }
 
     private void showBody(Net.Body body) {
         String info = body.notice;
         if (body.text.isEmpty() && info.isEmpty()) {
-            info = record.kind == Net.Record.KIND_INTERCEPTED ? "响应体为空" : kindLine(record);
+            info = (record.kind == Net.Record.KIND_INTERCEPTED || record.kind == Net.Record.KIND_CDP) ? "响应体为空" : kindLine(record);
         }
         pages[3].show(body.text, CodeDocument.language(record.mime, body.text), info, body.complete);
     }
@@ -160,8 +189,9 @@ final class Detail extends Dialog {
         Net.Body body = r.body;
         return "注意：可能含敏感信息，请勿公开粘贴。\n\n" + overview(r)
                 + "\n── 请求头 ──\n" + nz(r.requestHeaders)
+                + (r.requestBody.isEmpty() ? "" : "\n── 请求体 ──\n" + r.requestNotice + "\n" + r.requestBody)
                 + "\n── 响应头 ──\n" + nz(r.responseHeaders)
-                + "\n── 响应体 ──\n" + body.notice + "\n" + body.text;
+                + (r.webSocket ? "\n── 消息 ──\n" : "\n── 响应体 ──\n") + body.notice + "\n" + body.text;
     }
 
     private static String overview(Net.Record r) {
@@ -187,6 +217,7 @@ final class Detail extends Dialog {
         if (r.cost > 0) sb.append("    ").append(r.cost).append("ms");
         if (r.size > 0) sb.append("    ").append(r.size).append(" bytes");
         sb.append('\n');
+        if (r.cdp && !r.remoteAddress.isEmpty()) sb.append("远端地址: ").append(r.remoteAddress).append('\n');
         String kind = kindLine(r);
         if (kind.length() > 0) sb.append("状态: ").append(kind).append('\n');
         if (r.note != null && r.note.length() > 0) {
@@ -194,7 +225,7 @@ final class Detail extends Dialog {
         }
         sb.append('\n');
 
-        String timing = Perf.recordTimingText(r);
+        String timing = r.webSocket ? "" : Perf.recordTimingText(r);
         if (timing.length() > 0) sb.append(timing).append('\n');
 
         if (r.chain != null && r.chain.length() > 0) {
@@ -214,6 +245,8 @@ final class Detail extends Dialog {
 
     /** 详情页把「这条到底发生了什么」说透，而不是只给一个 ERR */
     private static String kindLine(Net.Record r) {
+        if (r.preflight) return "CORS 预检请求，检查服务器允许的来源、方法和请求头。";
+        if (r.cdp) return "CDP 观察 WebView 原始请求，未重放。请求头和响应头以内核提供的字段为准。";
         switch (r.kind) {
             case Net.Record.KIND_SKIPPED_BEFORE:
                 return "本工具未重放，交由 WebView 处理，无法确认响应状态。";

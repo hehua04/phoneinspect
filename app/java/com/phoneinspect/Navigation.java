@@ -15,6 +15,25 @@ final class Navigation {
     private int sequence;
     private Page page = new Page(0, "");
     private boolean awaitingStart;
+    private boolean awaitingCdp;
+
+    // WebView and DevTools deliver the same main navigation on different threads.
+    synchronized Page cdpRequest(String url) {
+        if (awaitingCdp && page.url.equals(url)) {
+            awaitingCdp = false;
+            return page;
+        }
+        return request(url);
+    }
+
+    synchronized void cdpStarted(String url, String visibleUrl) {
+        boolean first = !awaitingStart;
+        started(url, visibleUrl);
+        awaitingCdp = first && page.id != 0;
+    }
+
+    synchronized void endCdp() { awaitingCdp = false; }
+
     private String source = "";
     private String dom = "";
     private String domUrl = "";
@@ -24,6 +43,7 @@ final class Navigation {
     synchronized Page current() { return page; }
 
     synchronized Page request(String url) {
+        awaitingCdp = false;
         awaitingStart = true;
         return reset(++sequence, url);
     }

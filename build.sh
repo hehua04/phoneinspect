@@ -3,8 +3,8 @@
 # 用法：bash build.sh
 set -u
 case "${1:-debug}" in
-  debug|unsigned) BUILD_MODE="${1:-debug}" ;;
-  *) echo "Usage: bash build.sh [debug|unsigned]"; exit 1 ;;
+  debug|unsigned|preview) BUILD_MODE="${1:-debug}" ;;
+  *) echo "Usage: bash build.sh [debug|unsigned|preview]"; exit 1 ;;
 esac
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -16,6 +16,7 @@ BT="$SDK/build-tools/$BT_VER"
 AJAR="$SDK/platforms/android-35/android.jar"
 APP="$ROOT/app"
 OUT="$ROOT/build"
+if [ "$BUILD_MODE" = preview ]; then OUT="$ROOT/.workbuddy/preview/build"; fi
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) EXE=".exe" ;;
@@ -45,6 +46,10 @@ if [ ! -f "$VFILE" ]; then echo "!! 缺少 version.properties"; exit 1; fi
 VC="$(grep -E '^versionCode=' "$VFILE" | head -1 | cut -d= -f2 | tr -d ' \r')"
 VN="$(grep -E '^versionName=' "$VFILE" | head -1 | cut -d= -f2 | tr -d ' \r')"
 if [ -z "$VC" ] || [ -z "$VN" ]; then echo "!! version.properties 格式不对"; exit 1; fi
+if [ "$BUILD_MODE" = preview ]; then
+  VN="2.0.0-preview4"
+  VC=32
+fi
 echo "    版本：$VN ($VC)"
 
 rm -rf "$OUT" 2>/dev/null || true
@@ -62,9 +67,19 @@ echo "==> 1/6 编译资源"
 "$BT/aapt2$EXE" compile --dir "$APP/res" -o "$OUT/res.zip" || exit 1
 
 echo "==> 2/6 链接资源与清单"
+MANIFEST="$APP/AndroidManifest.xml"
+if [ "$BUILD_MODE" = preview ]; then
+  # Separate application and provider IDs, retaining the existing Java package.
+  sed -e 's/package="com.phoneinspect"/package="com.phoneinspect.preview"/' \
+      -e 's/android:name="\./android:name="com.phoneinspect./g' \
+      -e 's/com.phoneinspect.export/com.phoneinspect.preview.export/g' \
+      -e 's/label="PhoneInspect"/label="PhoneInspect Preview"/' \
+      "$MANIFEST" > "$OUT/AndroidManifest.xml" || exit 1
+  MANIFEST="$OUT/AndroidManifest.xml"
+fi
 "$BT/aapt2$EXE" link -o "$OUT/base.apk" -I "$AJAR" \
   --version-code "$VC" --version-name "$VN" \
-  --manifest "$APP/AndroidManifest.xml" "$OUT/res.zip" || exit 1
+  --manifest "$MANIFEST" "$OUT/res.zip" || exit 1
 
 echo "==> 3/6 编译 Java"
 mkdir -p "$OUT/classes"
@@ -111,6 +126,7 @@ if [ "$BUILD_MODE" = unsigned ]; then
 fi
 echo "==> 6/6 调试签名"
 APK="$OUT/PhoneInspect-debug.apk"
+if [ "$BUILD_MODE" = preview ]; then APK="$OUT/PhoneInspect-preview.apk"; fi
 KS="$ROOT/debug.keystore"
 if [ ! -f "$KS" ]; then
   keytool -genkeypair -keystore "$KS" -storepass android -keypass android \

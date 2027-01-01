@@ -19,8 +19,6 @@ import java.io.FileNotFoundException;
  */
 public class ExportProvider extends ContentProvider {
 
-    public static final String AUTHORITY = "com.phoneinspect.export";
-
     @Override
     public boolean onCreate() {
         return true;

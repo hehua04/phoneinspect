@@ -81,7 +81,9 @@ public class MainActivity extends Activity {
 
     private static final int REQ_EXPORT_SAVE = 1001;
     private static final String STATE_PENDING_EXPORT = "pendingExport";
-    private static final int TAB_PERF = 5;
+    private static final int TAB_PERF = 5, TAB_LAB = 6;
+    private LabView lab;
+    private TextView tabLab;
 
     private static final String JS =
             "(function(){if(window.__PI__)return;window.__PI__=1;"
@@ -248,6 +250,8 @@ public class MainActivity extends Activity {
             + "b{color:#3FD07A;font-weight:600}</style></head><body>"
             + "<h1>PhoneInspect</h1>"
             + "<p class=sub>在地址栏输入网址，下方面板会实时列出每个请求的状态码、耗时与完整响应头。</p>"
+            + "<div class=card><div class=t>CDP · 实验</div><div class=d>先点 CDP 再打开网页。"
+            + "直连本机 WebView 查看 POST、Blob、WebSocket 消息和耗时，不重发。请求体可能包含敏感信息，默认不导出。</div></div>"
             + "<div class=card><div class=t>拦截 GET</div><div class=d>原生层重发 GET 请求，可以看到 "
             + "<b>状态码、全部响应头、Set-Cookie、重定向链</b>。排查接口问题用这个。</div></div>"
             + "<div class=card><div class=t>仅记录</div><div class=d>只记录 URL 和请求头，不改动真实流量。"
@@ -296,6 +300,10 @@ public class MainActivity extends Activity {
     private static boolean crashHandlerInstalled;
 
     private final Net.Store store = Net.Store.get();
+    private CdpNetwork cdp;
+    private boolean cdpReady;
+    private int cdpSession;
+    private Runnable pendingNavigation;
     private volatile int mode = Net.MODE_INTERCEPT;
     private volatile int proto = Net.PROTO_AUTO;
     private int tab = PanelAdapter.TAB_NET;
@@ -495,7 +503,7 @@ public class MainActivity extends Activity {
             public void run() { if (web.canGoForward()) web.goForward(); }
         }));
         bar.addView(iconBtn("⟳", new Runnable() {
-            public void run() { web.reload(); }
+            public void run() { navigate(() -> web.reload()); }
         }));
 
         urlBar = new EditText(this);
@@ -597,9 +605,9 @@ public class MainActivity extends Activity {
         chips.setOrientation(LinearLayout.HORIZONTAL);
         chips.setGravity(Gravity.CENTER_VERTICAL);
 
-        modeChip = new TextView[3];
-        String[] names = {"拦截 GET", "仅记录", "关闭"};
-        for (int i = 0; i < 3; i++) {
+        modeChip = new TextView[4];
+        String[] names = {"拦截 GET", "仅记录", "关闭", "CDP"};
+        for (int i = 0; i < names.length; i++) {
             final int m = i;
             TextView c = chip(names[i]);
             c.setOnClickListener(new View.OnClickListener() {
@@ -692,12 +700,14 @@ public class MainActivity extends Activity {
         tabElem = tabBtn(PanelAdapter.TAB_ELEM);
         tabSrc = tabBtn(PanelAdapter.TAB_SRC);
         tabPerf = tabBtn(TAB_PERF);
+        tabLab = tabBtn(TAB_LAB);
         tabInfo = tabBtn(PanelAdapter.TAB_INFO);
         tabs.addView(tabNet);
         tabs.addView(tabLog);
         tabs.addView(tabElem);
         tabs.addView(tabSrc);
         tabs.addView(tabPerf);
+        tabs.addView(tabLab);
         tabs.addView(tabInfo);
         hs.addView(tabs);
         head.addView(hs, new LinearLayout.LayoutParams(0,
@@ -781,6 +791,9 @@ public class MainActivity extends Activity {
 
         perfView = buildPerfView();
         content.addView(perfView, full());
+
+        lab = new LabView(this);
+        content.addView(lab, full());
 
         infoView = buildInfoView();
         content.addView(infoView, full());
@@ -1247,7 +1260,8 @@ public class MainActivity extends Activity {
         }
 
         public void onPageStarted(WebView v, String u, Bitmap f) {
-            store.navigation.started(u, v.getUrl());
+            if (mode == Net.MODE_CDP) store.navigation.cdpStarted(u, v.getUrl());
+            else store.navigation.started(u, v.getUrl());
             store.main.removeCallbacks(perfCollectTask);
             Navigation.Page np = store.navigation.current();
             boolean home = u == null || u.startsWith("about:") || u.startsWith("data:");
@@ -1309,6 +1323,7 @@ public class MainActivity extends Activity {
         // 所以整段兜底：出问题就记一条然后交回 WebView，绝不让 App 闪退。
         try {
             final int activeMode = mode;
+            if (activeMode == Net.MODE_CDP) return null;
 
             String url = r.getUrl() == null ? "" : r.getUrl().toString();
             if (url.length() == 0
@@ -1517,9 +1532,9 @@ public class MainActivity extends Activity {
                     + "· 页面里程碑：TTFB / DOMContentLoaded / load / FCP / LCP / CLS\n"
                     + "· 长任务与交互延迟 INP（交互后点刷新）\n"
                     + "· 资源条目：数量、传输与解压大小\n"
-                    + "· 当前页请求的分类汇总与重放耗时 Top 5\n"
+                    + "· 当前页请求的分类汇总与请求耗时 Top 5\n"
                     + "· 请求瀑布图（浏览器资源计时，缺少页面指标时退回重放记录）\n\n"
-                    + "提示：三种模式都能采集页面指标；DNS / 连接 / 首字节等分阶段耗时来自"
+                    + "提示：各模式都能采集页面指标；DNS / 连接 / 首字节等分阶段耗时来自"
                     + "浏览器或重放层，点瀑布图查看详情。";
             perfSummary.setText(perfReport);
             waterfall.setVisibility(View.GONE);
@@ -1559,11 +1574,42 @@ public class MainActivity extends Activity {
         lastGoUrl = u;
         lastGoAt = now;
         hideKeyboard();
-        web.loadUrl(u);
+        final String target = u;
+        navigate(() -> web.loadUrl(target));
+    }
+
+    private void navigate(Runnable action) {
+        if (mode == Net.MODE_CDP && !cdpReady) pendingNavigation = action;
+        else action.run();
+    }
+
+    private void connectCdp() {
+        modeChip[Net.MODE_CDP].setText("连接中…");
+        final int session = ++cdpSession;
+        cdp = new CdpNetwork(store, new CdpNetwork.Listener() {
+            @Override public void ready() {
+                if (cdpSession != session) return;
+                cdpReady = true;
+                modeChip[Net.MODE_CDP].setText("CDP");
+                Toast.makeText(MainActivity.this, "CDP 已连接，记录后续请求", Toast.LENGTH_SHORT).show();
+                Runnable action = pendingNavigation;
+                pendingNavigation = null;
+                if (action != null) action.run();
+            }
+
+            @Override public void failed(String reason) {
+                if (cdpSession != session) return;
+                Runnable action = pendingNavigation;
+                setMode(Net.MODE_RECORD, false);
+                Toast.makeText(MainActivity.this, "CDP " + reason + "，已切换为仅记录", Toast.LENGTH_LONG).show();
+                if (action != null) action.run();
+            }
+        });
+        cdp.start();
     }
 
     /** 导航后把焦点从地址栏拿走，否则地址栏握着焦点，页面里的输入框拿不到输入法 */
-    private void hideKeyboard() {
+    void hideKeyboard() {
         try {
             InputMethodManager imm = (InputMethodManager)
                     getSystemService(Context.INPUT_METHOD_SERVICE);
@@ -1575,12 +1621,24 @@ public class MainActivity extends Activity {
     }
 
     private void setMode(int m, boolean toast) {
+        if (cdp != null) {
+            if (m == Net.MODE_CDP) return;
+            cdpSession++;
+            cdp.stop();
+            cdp = null;
+            cdpReady = false;
+            pendingNavigation = null;
+            modeChip[Net.MODE_CDP].setText("CDP");
+        }
         mode = m;
-        for (int i = 0; i < 3; i++) {
+        for (TextView chip : protoChip) chip.setVisibility(m == Net.MODE_CDP ? View.GONE : View.VISIBLE);
+        for (int i = 0; i < modeChip.length; i++) {
             boolean on = (i == m);
             modeChip[i].setTextColor(on ? 0xFF0F1115 : C_DIM);
             modeChip[i].setBackground(round(on ? C_ACC : 0xFF232830, 6));
         }
+        if (tab == PanelAdapter.TAB_INFO) infoBody.setText(infoText());
+        if (m == Net.MODE_CDP) { connectCdp(); return; }
         if (toast) {
             String[] hint = {
                     "拦截 GET：可看状态码与完整响应头",
@@ -1622,9 +1680,9 @@ public class MainActivity extends Activity {
         if (t != PanelAdapter.TAB_ELEM && pickOn) togglePick();
         tab = t;
 
-        TextView[] tabs = {tabNet, tabLog, tabElem, tabSrc, tabPerf, tabInfo};
+        TextView[] tabs = {tabNet, tabLog, tabElem, tabSrc, tabPerf, tabLab, tabInfo};
         int[] ids = {PanelAdapter.TAB_NET, PanelAdapter.TAB_LOG, PanelAdapter.TAB_ELEM,
-                PanelAdapter.TAB_SRC, TAB_PERF, PanelAdapter.TAB_INFO};
+                PanelAdapter.TAB_SRC, TAB_PERF, TAB_LAB, PanelAdapter.TAB_INFO};
         for (int i = 0; i < tabs.length; i++) {
             boolean on = (ids[i] == t);
             tabs[i].setTextColor(on ? C_ACC : C_DIM);
@@ -1637,6 +1695,12 @@ public class MainActivity extends Activity {
         elementView.setVisibility(t == PanelAdapter.TAB_ELEM ? View.VISIBLE : View.GONE);
         sourceView.setVisibility(t == PanelAdapter.TAB_SRC ? View.VISIBLE : View.GONE);
         perfView.setVisibility(t == TAB_PERF ? View.VISIBLE : View.GONE);
+        lab.setVisibility(t == TAB_LAB ? View.VISIBLE : View.GONE);
+        if (t == TAB_LAB) {
+            lab.suggest(web.getUrl());
+            tabLab.post(() -> tabLab.requestRectangleOnScreen(new android.graphics.Rect(0, 0,
+                    tabLab.getWidth(), tabLab.getHeight()), true));
+        }
         infoView.setVisibility(t == PanelAdapter.TAB_INFO ? View.VISIBLE : View.GONE);
 
         // 导出内容同时包含网络和控制台，所以两个 tab 都应该能导出
@@ -1833,7 +1897,7 @@ public class MainActivity extends Activity {
         String info = "";
         if (text.isEmpty()) {
             info = srcDom ? "正在抓取 DOM… 若无结果请在加载完成后刷新"
-                    : "尚未取得当前主文档。请开启「拦截 GET」后重新加载网页。";
+                    : "尚未取得当前主文档。请开启「拦截 GET」或「CDP」后重新加载网页。";
         }
         activeReader().show(text, CodeDocument.HTML, info, true);
     }
@@ -1967,16 +2031,15 @@ public class MainActivity extends Activity {
                 .append("  (API ").append(android.os.Build.VERSION.SDK_INT).append(")\n");
         sb.append("屏幕  ").append(getResources().getDisplayMetrics().widthPixels)
                 .append(" × ").append(getResources().getDisplayMetrics().heightPixels).append('\n');
-        sb.append("模式  ").append(mode == Net.MODE_INTERCEPT ? "拦截 GET"
-                : mode == Net.MODE_RECORD ? "仅记录" : "关闭").append('\n');
-        sb.append("协议  ").append(proto == Net.PROTO_H1 ? "仅 HTTP/1.1"
-                : proto == Net.PROTO_H2 ? "探测 HTTP/2" : "自动（h2 优先）").append('\n');
+        sb.append("模式  ").append(modeName()).append('\n');
+        sb.append("协议  ").append(protoName()).append('\n');
         sb.append("记录  ").append(store.recordCount()).append(" 条请求 / ")
                 .append(store.logCount()).append(" 条日志\n\n");
         sb.append("说明\n");
         sb.append("· 拦截模式下 GET 请求由原生层重发一次，因此能看到状态码、完整响应头、")
                 .append("Set-Cookie 和重定向链。\n");
-        sb.append("· POST / PUT 不重发（拿不到请求体），只记录 URL 与请求头。\n");
+        sb.append("· 诊断：横滑标签栏进入，或从请求详情带入域名。仅主动测试根路径，不带登录凭据。\n");
+        sb.append("· CDP 直接观察 WebView，不重放。可看内核提供的 POST 请求体、文本响应、Blob 请求和 WebSocket 消息，文件字段可能省略。其他模式只记录 POST 请求信息。\n");
         sb.append("· 页面出现异常时，切到「仅记录」或「关闭」做对比。\n");
         sb.append("· H2 用于探测。未协商到 HTTP/2 时会记录结果，交回 WebView 加载。\n");
         sb.append("· 超过 4 MiB 的响应和流媒体边读边传。流式文本在关闭时从前 8192 字节生成预览。\n");
@@ -2004,7 +2067,10 @@ public class MainActivity extends Activity {
     // ---- 导出 / 分享 ----
 
     private void exportAll() {
-        final String text = buildExport();
+        exportText(buildExport());
+    }
+
+    void exportText(final String text) {
         if (text == null) {
             Toast.makeText(this, "还没有记录", Toast.LENGTH_SHORT).show();
             return;
@@ -2120,6 +2186,7 @@ public class MainActivity extends Activity {
 
     private static String kindName(int kind) {
         switch (kind) {
+            case Net.Record.KIND_CDP: return "CDP 观察";
             case Net.Record.KIND_SKIPPED_BEFORE: return "未重放";
             case Net.Record.KIND_SKIPPED_AFTER: return "已探测未接管";
             case Net.Record.KIND_CANCELED: return "已取消";
@@ -2129,12 +2196,12 @@ public class MainActivity extends Activity {
     }
 
     private String modeName() {
-        return mode == Net.MODE_INTERCEPT ? "拦截 GET"
+        return mode == Net.MODE_CDP ? "CDP" : mode == Net.MODE_INTERCEPT ? "拦截 GET"
                 : mode == Net.MODE_RECORD ? "仅记录" : "关闭";
     }
 
     private String protoName() {
-        return proto == Net.PROTO_H1 ? "仅 HTTP/1.1"
+        return mode == Net.MODE_CDP ? "由 WebView 协商" : proto == Net.PROTO_H1 ? "仅 HTTP/1.1"
                 : proto == Net.PROTO_H2 ? "探测 HTTP/2" : "自动（h2 优先）";
     }
 
@@ -2147,7 +2214,7 @@ public class MainActivity extends Activity {
             return;
         }
 
-        Uri uri = Uri.parse("content://" + ExportProvider.AUTHORITY + "/" + f.getName());
+        Uri uri = Uri.parse("content://" + getPackageName() + ".export/" + f.getName());
         Intent i = new Intent(Intent.ACTION_SEND);
         i.setType("text/plain");
         i.putExtra(Intent.EXTRA_STREAM, uri);
@@ -2254,10 +2321,10 @@ public class MainActivity extends Activity {
                 : t == PanelAdapter.TAB_LOG ? "控制台 0"
                 : t == PanelAdapter.TAB_ELEM ? "元素"
                 : t == PanelAdapter.TAB_SRC ? "源码"
-                : t == TAB_PERF ? "性能" : "信息");
+                : t == TAB_PERF ? "性能" : t == TAB_LAB ? "诊断" : "信息");
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(9), dp(6), dp(9), dp(6));
+        tv.setPadding(dp(5), dp(6), dp(5), dp(6));
         tv.setClickable(true);
         tv.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { setTab(t); }
@@ -2270,7 +2337,7 @@ public class MainActivity extends Activity {
         tv.setText(s);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         tv.setTextColor(C_DIM);
-        tv.setPadding(dp(9), dp(5), dp(9), dp(5));
+        tv.setPadding(dp(7), dp(5), dp(7), dp(5));
         tv.setClickable(true);
         tv.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { r.run(); }
@@ -2306,6 +2373,12 @@ public class MainActivity extends Activity {
 
     private int dp(int v) {
         return PanelAdapter.dp(this, v);
+    }
+
+    void diagnose(Net.Record record) {
+        setTab(TAB_LAB);
+        setExpanded(true);
+        lab.from(record);
     }
 
     private void setExpanded(boolean value) {
@@ -2411,6 +2484,9 @@ public class MainActivity extends Activity {
     }
 
     protected void onDestroy() {
+        if (lab != null) lab.destroy();
+        cdpSession++;
+        if (cdp != null) cdp.stop();
         store.detach(refreshListener);
         if (detail != null) detail.dismiss();
         if (rawReader != null) rawReader.clear();

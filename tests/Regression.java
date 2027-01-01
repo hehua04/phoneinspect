@@ -48,6 +48,115 @@ public final class Regression {
                 && adapter.recordFor(null, 400).id == 6, "unassigned and eviction");
     }
 
+    private static void lab() throws Exception {
+        check(NetLab.root("https://EXAMPLE.org:8443/demo?private=true#id").toString()
+                .equals("https://example.org:8443/"), "diagnostics preserve port, strip path and query");
+        check(NetLab.root("example.org").toString().equals("https://example.org/"), "diagnostic default HTTPS");
+        check(NetLab.root("http://[::1]:8080/test").toString().equals("http://[::1]:8080/"), "IPv6 literal");
+        check(NetLab.root("file:///abc") == null && NetLab.root("blob:https://example.org/file") == null
+                && NetLab.root("https://user:pw@example.org") == null && NetLab.root("about:blank") == null,
+                "unsupported targets and credentials");
+        java.net.InetAddress v4 = java.net.InetAddress.getByName("127.0.0.1");
+        java.net.InetAddress v6 = java.net.InetAddress.getByName("::1");
+        check(NetLab.family(java.util.Arrays.asList(v6, v4), 4).get(0).equals(v4)
+                && NetLab.family(java.util.Arrays.asList(v4, v6), 6).size() == 1, "address families");
+        Net.Record record = new Net.Record();
+        record.cdp = true;
+        record.url = "https://example.org/sensitive";
+        record.requestHeaders = "Authorization: secret";
+        record.remoteAddress = "127.0.0.1";
+        String ref = NetLab.reference(record);
+        check(ref.contains("127.0.0.1") && !ref.contains("sensitive") && !ref.contains("secret"), "safe reference");
+        check(CdpNetwork.preflight("OPTIONS", "Preflight", "")
+                && CdpNetwork.preflight("OPTIONS", "Other", "Origin: test\naccess-control-request-method: POST"),
+                "preflight type and header");
+        check(!CdpNetwork.preflight("OPTIONS", "Fetch", "X-Note: Access-Control-Request-Method:")
+                && !CdpNetwork.preflight("GET", "Fetch", "Access-Control-Request-Method: GET"), "ordinary requests");
+        record.preflight = true;
+        check(Net.Body.missing(record, "No resource with given identifier").notice.contains("预检"), "preflight notice");
+    }
+
+    private static void cdp() {
+        CdpMessages ws = new CdpMessages();
+        ws.frame(true, 1, "ping", 12);
+        ws.frame(false, 2, "YWJj", 15);
+        Net.Body live = ws.snapshot("已连接", true);
+        check(live.pending && live.text.contains("+12 ms ↑ 发送 ping")
+                && live.text.contains("↓ 接收 二进制 Base64 YWJj"), "WS directions and binary");
+        for (int i = 0; i < 100; i++) ws.frame(false, 1, "msg" + i, i);
+        Net.Body closed = ws.snapshot("关闭", false);
+        check(!closed.pending && !closed.text.contains("ping") && closed.notice.contains("移除较早 2 条")
+                && live.text.contains("ping"), "WS rolling snapshots");
+        for (int i = 0; i < 15; i++) ws.frame(true, 1, repeat('x', 9000), i);
+        Net.Body capped = ws.snapshot("", true);
+        check(capped.text.length() <= 65536 && capped.text.contains("截断"), "WS cap");
+        CdpPrefix prefix = new CdpPrefix();
+        Net.Body missing = Net.Body.missing("evicted");
+        check(prefix.recover(missing, "") == missing, "empty stream");
+        prefix.add("5A==");
+        prefix.add("uK0=");
+        Net.Body backup = prefix.recover(missing, "unknown-encoding");
+        check(!backup.complete && backup.text.equals("中") && backup.notice.contains("移除"), "split UTF8 stream");
+        Net.Body valid = Net.Body.observed("full");
+        check(prefix.recover(valid, "") == valid, "prefer original body");
+        prefix.add(java.util.Base64.getEncoder().encodeToString(repeat('a', 70000).getBytes()));
+        check(prefix.recover(missing, "").text.length() == 65534, "stream byte limit");
+        check(CdpPrefix.blob("YWJj").complete && !CdpPrefix.blob(repeat('a', 70000)).complete, "binary blob cap");
+
+        Navigation n = new Navigation();
+        String url = "https://test.example/";
+        n.cdpStarted(url, url);
+        int first = n.current().id;
+        check(n.cdpRequest(url).id == first, "WebView starts before CDP");
+        int reload = n.cdpRequest(url).id;
+        n.cdpStarted(url, url);
+        check(reload != first && n.current().id == reload, "CDP starts before WebView");
+        store.clearRecords();
+        Net.Record r = new Net.Record();
+        r.cdp = true; r.kind = Net.Record.KIND_CDP; r.navId = reload;
+        r.status = 201; r.cost = 111; r.ttfbMs = 100; r.mainFrame = true;
+        int epoch = store.generation();
+        store.addObserved(r, epoch);
+        r.body = new Net.Body("ok", "", true);
+        store.addObserved(r, epoch);
+        check(store.recordCount() == 1 && store.records.get(0).body.text.equals("ok"), "CDP update single row");
+        Perf.Metrics m = new Perf.Metrics();
+        m.navId = reload; m.js = true;
+        String report = Perf.pageReport(m, store.records);
+        check(report.contains("请求耗时 Top") && !report.contains("主文档重放"), "CDP timing label");
+        store.clearRecords();
+        store.addObserved(new Net.Record(), epoch);
+        check(store.recordCount() == 0, "ignore late CDP reply");
+        for (int i = 0; i < 75; i++) {
+            Net.Record payload = new Net.Record();
+            payload.requestBody = new String(new char[65536]);
+            store.addRecord(payload);
+        }
+        int chars = 0;
+        for (Net.Record row : store.records) chars += row.requestBody.length();
+        check(chars <= Net.Store.BODY_CHARS, "request payload budget");
+        store.clearRecords();
+        int mb = 1024 * 1024;
+        check(Net.Store.cdpBudget(64L * mb) == 4 * mb && Net.Store.cdpBudget(256L * mb) == 8 * mb
+                && Net.Store.cdpBudget(512L * mb) == 12 * mb, "CDP history limits");
+        Net.Record doc = new Net.Record();
+        doc.cdp = doc.mainFrame = true;
+        doc.body = Net.Body.observed(repeat('文', 400000));
+        store.addRecord(doc);
+        String big = repeat('中', mb);
+        for (int i = 0; i < 14; i++) {
+            Net.Record item = new Net.Record();
+            item.cdp = true;
+            item.body = Net.Body.observed(big);
+            store.addRecord(item);
+        }
+        chars = 0;
+        for (Net.Record row : store.records) chars += row.body.text.length();
+        check(doc.body.complete && chars <= Net.Store.cdpBudget(Runtime.getRuntime().maxMemory()),
+                "prefer main document within CDP history budget");
+        store.clearRecords();
+    }
+
     private static void navigation() {
         Navigation n = new Navigation();
         String a = "https://example.test/1", b = "https://example.test/2";
@@ -240,6 +349,13 @@ public final class Regression {
         check(Net.Body.decoded(limit, limit.length()).complete, "exact body limit");
         check(!Net.Body.decoded(limit, limit.length()+1).complete, "above body limit");
         check(Net.Body.prefix("a😀b", 2).equals("a"), "preview surrogate");
+        check(Net.Body.observed(repeat('文', 816030)).complete, "CDP text above legacy replay limit");
+        Net.Body clipped = Net.Body.observed(repeat('a', Net.Body.CDP_CHARS - 1) + "😀");
+        check(!clipped.complete && clipped.text.length() == Net.Body.CDP_CHARS - 1, "CDP text cap");
+        check(Net.Body.missing("Request content was evicted from inspector cache").notice.contains("移除"),
+                "CDP evicted body reason");
+        check(Net.Body.missing("No resource with given identifier found").notice.contains("换页"),
+                "CDP stale id reason");
         for (int i = 0; i < 10; i++) {
             Net.Record r = new Net.Record();
             r.body = Net.Body.decoded(limit, limit.length());
@@ -460,6 +576,8 @@ public final class Regression {
         bodies();
         perfModel();
         replayTiming();
+        lab();
+        cdp();
         System.out.println("PASS: " + passed + " checks");
     }
 }

@@ -173,7 +173,7 @@ public final class Perf {
 
         String description() {
             StringBuilder sb = new StringBuilder(url);
-            sb.append(replay ? "\n\n重放计时（按阶段汇总）" : "\n\n浏览器计时")
+            sb.append(replay ? (record.cdp ? "\n\nCDP 计时" : "\n\n重放计时（按阶段汇总）") : "\n\n浏览器计时")
                     .append("\n开始  ").append(startMs == 0 ? "0 ms" : ms(startMs))
                     .append("\n总计  ").append(ms(durationMs));
             if (resource != null && resource.transfer > 0)
@@ -511,7 +511,9 @@ public final class Perf {
                 sb.append('\n');
             }
             if (r.reused) sb.append("  连接复用   是\n");
-            sb.append("  等待首字节 ").append(ms(r.ttfbMs)).append('\n');
+            if (r.cdp && r.waitMs >= 0)
+                sb.append("  发送后等待 ").append(ms(r.waitMs)).append('\n');
+            sb.append(r.cdp ? "  首字节累计 " : "  等待首字节 ").append(ms(r.ttfbMs)).append('\n');
             sb.append("  读取响应   ").append(ms(Math.max(0, r.cost - r.ttfbMs))).append('\n');
             if (r.wireSize > 0) {
                 sb.append("  传输       ").append(bytes(r.wireSize));
@@ -528,6 +530,9 @@ public final class Perf {
     /** 性能面板和导出共用的文本报告 */
     public static String pageReport(Metrics m, List<Net.Record> recs) {
         StringBuilder sb = new StringBuilder();
+        boolean cdp = false;
+        if (recs != null) for (Net.Record r : recs)
+            if (r != null && r.navId == m.navId && r.cdp) { cdp = true; break; }
         sb.append("页面  ").append(m.url).append('\n');
         sb.append("加载  ");
         if (m.nativeLoadMs >= 0) {
@@ -585,14 +590,14 @@ public final class Perf {
                 Category c = cats.get(i);
                 sb.append("  ").append(padRight(c.name, 4)).append(' ')
                         .append(c.count).append(" 个 · ").append(bytes(c.bytes));
-                if (c.costMs > 0) sb.append(" · 重放 ").append(ms(c.costMs));
+                if (c.costMs > 0) sb.append(cdp ? " · 请求 " : " · 重放 ").append(ms(c.costMs));
                 sb.append('\n');
             }
         }
 
         List<Net.Record> top = slowest(recs, m.navId, 5);
         if (!top.isEmpty()) {
-            sb.append("\n重放耗时 Top ").append(top.size()).append('\n');
+            sb.append(cdp ? "\n请求耗时 Top " : "\n重放耗时 Top ").append(top.size()).append('\n');
             for (int i = 0; i < top.size(); i++) {
                 Net.Record r = top.get(i);
                 String u = r.finalUrl != null && r.finalUrl.length() > 0 ? r.finalUrl : r.url;
@@ -604,14 +609,15 @@ public final class Perf {
 
         int totalBars = barTotal(m, recs == null ? Collections.<Net.Record>emptyList() : recs);
         if (totalBars > 0) {
-            sb.append("\n瀑布  ").append(jsBars(m) ? "浏览器资源计时" : "重放记录计时")
+            sb.append("\n瀑布  ").append(jsBars(m) ? "浏览器资源计时" : cdp ? "请求记录计时" : "重放记录计时")
                     .append(" · 共 ").append(totalBars).append(" 条");
             if (totalBars > BAR_LIMIT) sb.append("（画前 ").append(BAR_LIMIT).append(" 条）");
             sb.append('\n');
             sb.append("  点行查看详情 · 紫 DNS · 蓝 连接 · 粉 TLS · 橙 等待 · 绿 读取 · 灰 其他或未知\n");
         }
 
-        sb.append("\n提示：已匹配的拦截请求按重放耗时占比分色，条长仍为页面计时。拦截模式下页面 TTFB 偏小、资源条目不报大小；耗时含调试层开销；"
+        if (cdp) sb.append("\n提示：CDP 记录来自 WebView，主文档在收到响应头前即可查看。CLS 为简化累计值。\n");
+        else sb.append("\n提示：已匹配的拦截请求按重放耗时占比分色，条长仍为页面计时。拦截模式下页面 TTFB 偏小、资源条目不报大小；耗时含调试层开销；"
                 + "流式响应读取结束后才有完整耗时；CLS 为简化累计值。\n");
         return sb.toString();
     }
@@ -620,7 +626,7 @@ public final class Perf {
         if (recs == null) return null;
         for (int i = 0; i < recs.size(); i++) {
             Net.Record r = recs.get(i);
-            if (r != null && r.navId == navId && r.mainFrame && r.ttfbMs > 0) return r;
+            if (r != null && r.navId == navId && !r.cdp && r.mainFrame && r.ttfbMs > 0) return r;
         }
         return null;
     }

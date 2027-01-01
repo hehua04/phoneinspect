@@ -87,7 +87,7 @@ public class PanelAdapter extends BaseAdapter {
         if (filterNet == FILTER_FAIL && !isFail(r)) return false;
         if (filterNet == FILTER_MAIN && !r.mainFrame) return false;
         if (filterText.length() == 0) return true;
-        return has(r.url) || has(r.finalUrl) || has(r.method) || has(r.note);
+        return has(r.url) || has(r.finalUrl) || has(r.method) || has(r.note) || (r.preflight && has("预检 Preflight"));
     }
 
     private boolean isFail(Net.Record r) {
@@ -370,6 +370,7 @@ public class PanelAdapter extends BaseAdapter {
      * 有码就显示码（橙色表示"拿到了但内容没回填"），没码就说清楚是没发还是失败。
      */
     private String statusText(Net.Record r) {
+        if (r.cdp && r.status < 0 && r.body.pending) return "等待";
         if (r.kind == Net.Record.KIND_SKIPPED_BEFORE) return "跳过";
         if (r.kind == Net.Record.KIND_CANCELED) return "已取消";
         if (r.kind == Net.Record.KIND_FAILED) return "失败";
@@ -389,6 +390,7 @@ public class PanelAdapter extends BaseAdapter {
             default:
                 break;
         }
+        if (r.cdp && r.status < 0 && r.body.pending) return 0xFF87BCFF;
         if (r.status < 0) return 0xFFFF6B6B;
         if (r.status < 300) return 0xFF3FD07A;
         if (r.status < 400) return 0xFFFFB454;
@@ -405,20 +407,25 @@ public class PanelAdapter extends BaseAdapter {
 
     private String subOf(Net.Record r) {
         StringBuilder sb = new StringBuilder();
+        if (r.webSocket) return r.note;
+        if (r.preflight) sb.append("预检 · ");
+        if (r.url.startsWith("blob:")) sb.append("Blob · ");
         if (r.mainFrame) sb.append("主文档");
 
-        boolean skipped = r.kind != Net.Record.KIND_INTERCEPTED;
+        if (r.cdp) sb.append(r.mainFrame ? " · CDP" : "CDP");
+        boolean skipped = r.kind != Net.Record.KIND_INTERCEPTED && r.kind != Net.Record.KIND_CDP;
         String note = r.note == null ? "" : r.note;
 
         if (skipped) {
             if (sb.length() > 0) sb.append(" · ");
             sb.append(note.length() > 0 ? note : kindWord(r.kind));
-            if (r.kind == Net.Record.KIND_CANCELED) sb.append(" · ").append(r.cost).append("ms");
+            if (r.cdp || r.kind == Net.Record.KIND_CANCELED) sb.append(" · ").append(r.cost).append("ms");
             return sb.toString();
         }
         if (sb.length() > 0) sb.append(" · ");
 
-        if (note.length() > 0) {
+        if (r.cdp && r.body.pending) sb.append(r.status < 0 ? "等待响应头" : "等待读取正文");
+        else if (note.length() > 0) {
             sb.append(note);
         } else {
             sb.append(r.cost).append("ms").append(" · ").append(size(r.size));
